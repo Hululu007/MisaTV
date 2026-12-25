@@ -10,6 +10,20 @@ void main() {
     PlayerKeyLayer layer = PlayerKeyLayer.root,
   }) => playerKeyActionOf(key, tvSemantics: tv, layer: layer);
 
+  test('桌面和 TV 的专用音量键与静音键交给系统', () {
+    for (final tv in [false, true]) {
+      for (final layer in PlayerKeyLayer.values) {
+        for (final key in [
+          LogicalKeyboardKey.audioVolumeUp,
+          LogicalKeyboardKey.audioVolumeDown,
+          LogicalKeyboardKey.audioVolumeMute,
+        ]) {
+          expect(of(key, tv: tv, layer: layer), PlayerKeyAction.none);
+        }
+      }
+    }
+  });
+
   group('根焦点 · TV 语义', () {
     test('OK = 播放 / 暂停并唤出控制栏', () {
       expect(of(LogicalKeyboardKey.enter), PlayerKeyAction.togglePlay);
@@ -55,18 +69,6 @@ void main() {
         PlayerKeyAction.seekForward,
       );
       expect(of(LogicalKeyboardKey.mediaRewind), PlayerKeyAction.seekBackward);
-    });
-
-    test('音量键直通', () {
-      expect(of(LogicalKeyboardKey.audioVolumeUp), PlayerKeyAction.volumeUp);
-      expect(
-        of(LogicalKeyboardKey.audioVolumeDown),
-        PlayerKeyAction.volumeDown,
-      );
-      expect(
-        of(LogicalKeyboardKey.audioVolumeMute),
-        PlayerKeyAction.toggleMute,
-      );
     });
 
     test('桌面快捷键不丢', () {

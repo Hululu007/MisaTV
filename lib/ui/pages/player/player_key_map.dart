@@ -82,7 +82,7 @@ PlayerKeyAction playerKeyActionOf(
     }
   }
 
-  // 媒体键 / 音量键直通：两种语义下都不该被吞。
+  // 专用音量键交给系统，避免同时改变系统和播放器音量。
   switch (intent) {
     case TvIntent.playPause:
       return PlayerKeyAction.togglePlay;
@@ -97,11 +97,9 @@ PlayerKeyAction playerKeyActionOf(
     case TvIntent.rewind:
       return PlayerKeyAction.seekBackward;
     case TvIntent.volumeUp:
-      return PlayerKeyAction.volumeUp;
     case TvIntent.volumeDown:
-      return PlayerKeyAction.volumeDown;
     case TvIntent.mute:
-      return PlayerKeyAction.toggleMute;
+      return PlayerKeyAction.none;
     default:
       break;
   }
