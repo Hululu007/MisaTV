@@ -1,3 +1,4 @@
+import '../../core/logging/log_redact.dart';
 import '../../models/vod.dart';
 
 /// 猫源 `.js.md5` 实际指向的脚本在交给 Node 前做最基本的内容校验。
@@ -22,8 +23,7 @@ void validateCatVodScript(String raw, String url) {
 String _safeUrl(String url) {
   try {
     final uri = Uri.parse(url);
-    if (uri.userInfo.isEmpty) return url;
-    return uri.replace(userInfo: '').toString();
+    return redactUrl(uri.replace(userInfo: '').toString());
   } catch (_) {
     return '（地址无效）';
   }

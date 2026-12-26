@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import http from 'node:http';
+import net from 'node:net';
 import path from 'node:path';
 import readline from 'node:readline';
 import { spawn } from 'node:child_process';
@@ -57,15 +58,34 @@ process.env.NODE_PATH = dataDir;
 // 新式 bundle 的监听端口 / 地址（它不读 PORT）。
 process.env.DEV_HTTP_PORT = String(port);
 process.env.DEV_HTTP_HOST = '127.0.0.1';
+// MisaTV 自行处理弹幕。支持此选项的包无需在开放配置端口前先启动
+// 附属的 vendor/danmu_api 服务，单文件订阅通常也不包含该目录。
+process.env.SKIP_DANMU_API_BOOT ??= '1';
 
 // 部分新式猫源 bundle 是「Dart 宿主定制版 CatPaw」：start() 里直接引用宿主
 // 预先注入的两个全局，Node 单独加载时并不存在：
 //   catServerFactory —— Fastify 的 serverFactory，默认用 node:http 创建服务器；
 //   catDartServerPort() —— Dart 侧消息桥端口，桌面端没有该桥，返回 0 表示不启用。
 // 不补齐时 start() 会抛 `catServerFactory is not defined`，导入直接失败。
-if (typeof globalThis.catServerFactory !== 'function') {
-  globalThis.catServerFactory = (handler) => http.createServer(handler);
-}
+// 部分 CatPaw 包固定调用 listen(0, ...)，并不读取 DEV_HTTP_PORT。
+// 让宿主创建的主服务始终监听 Dart 预留的回环端口；不要改全局 HTTP 原型。
+let primaryServer;
+globalThis.catServerFactory = (handler) => {
+  const server = http.createServer(handler);
+  const listen = server.listen.bind(server);
+  server.listen = (...args) => {
+    primaryServer ??= server;
+    const callback = args.at(-1);
+    const options = {
+      host: '127.0.0.1',
+      port: server === primaryServer ? port : 0,
+    };
+    return typeof callback === 'function'
+      ? listen(options, callback)
+      : listen(options);
+  };
+  return server;
+};
 if (typeof globalThis.catDartServerPort !== 'function') {
   globalThis.catDartServerPort = () => 0;
 }
@@ -149,12 +169,19 @@ if (!catpaw) {
 async function waitForServer(timeoutMs = 90000) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline && !childExited) {
-    try {
-      const res = await fetch('http://127.0.0.1:' + port + '/config');
-      if (res.ok || res.status === 404) return true;
-    } catch (_) {
-      // 还没起来
-    }
+    // 这里只检查端口。/config 可能要加载大量站点，不能在启动时重复调用，
+    // 也不能把配置 HTTP 错误误判为服务尚未启动而重试 90 秒。
+    const listening = await new Promise((resolve) => {
+      const socket = net.createConnection({host: '127.0.0.1', port});
+      const finish = (value) => {
+        socket.destroy();
+        resolve(value);
+      };
+      socket.once('connect', () => finish(true));
+      socket.once('error', () => finish(false));
+      socket.setTimeout(1000, () => finish(false));
+    });
+    if (listening) return true;
     await new Promise((r) => setTimeout(r, 250));
   }
   return false;
@@ -227,7 +254,11 @@ rl.on('line', async (line) => {
     } else {
       throw new Error('unknown operation: ' + op);
     }
-    const res = await fetch(url, init);
+    let res = await fetch(url, init);
+    if (op === 'config' && (res.status === 404 || res.status === 405)) {
+      await res.body?.cancel();
+      res = await fetch('http://127.0.0.1:' + port + '/full-config', init);
+    }
     const body = await res.text();
     send({ id: request.id, ok: res.ok, status: res.status, body });
   } catch (error) {

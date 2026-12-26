@@ -9,6 +9,7 @@ import 'package:flutter/services.dart'
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 
+import '../../core/app_variant.dart';
 import '../../core/logging/log_redact.dart';
 import '../../core/platform/process_job.dart';
 import '../../models/site_config.dart';
@@ -290,22 +291,15 @@ class NodeCatVodService {
     if (scriptUrl == null) {
       throw SourceException('猫源地址必须是 http(s) 的 .js.md5 地址');
     }
-    final expected = await _download(md5Url.trim());
-    final checksum = RegExp(r'[0-9a-fA-F]{32}').firstMatch(expected)?.group(0);
-    if (checksum == null) {
-      throw SourceException('猫源 .md5 返回的不是 32 位校验摘要');
+    if (kMisaTv && Platform.isAndroid && nodeOverride == null) {
+      throw SourceException('TV 版未内置 Node.js，无法运行 .js.md5 猫源。请改用普通订阅或直播列表。');
     }
-    final source = await _download(scriptUrl);
-    final actual = crypto.md5.convert(utf8.encode(source)).toString();
-    if (actual.toLowerCase() != checksum.toLowerCase()) {
-      throw SourceException('猫源 JS 与 .md5 校验不一致，已停止加载');
-    }
-    validateCatVodScript(source, scriptUrl);
+    final (bytes, actual) = await _verifiedScript(md5Url.trim(), scriptUrl);
 
     final id = crypto.md5.convert(utf8.encode(scriptUrl)).toString();
     final root = await _root();
     final scriptFile = File(p.join(root.path, '$id.js'));
-    await scriptFile.writeAsString(source, flush: true);
+    await scriptFile.writeAsBytes(bytes, flush: true);
     final existing = _processes[id] ?? await _starting[id];
     if (existing != null && existing.sourceHash != actual) {
       await existing.close();
@@ -313,12 +307,50 @@ class NodeCatVodService {
     }
     final process = await _ensureProcess(id);
     final reply = await process.request({'op': 'config'});
-    final decoded = jsonDecode(_rewrite(reply.body, id, process.port));
+    final Object? decoded;
+    try {
+      decoded = jsonDecode(reply.body);
+    } on FormatException {
+      throw SourceException('猫源 Node 服务未返回有效的 JSON 配置');
+    }
     if (decoded is! Map) {
       throw SourceException('猫源 Node 服务返回的配置格式无效');
     }
-    return const JsonEncoder.withIndent('  ')
-        .convert(_rewriteConfig(Map<String, dynamic>.from(decoded), id));
+    // 先把本机 /spider/... 转成可调用的 nodecat:// 接口，再为封面等资源
+    // 改写中继地址。相反顺序会把站点接口也改成普通 HTTP 地址。
+    final config = _rewriteConfig(Map<String, dynamic>.from(decoded), id);
+    return _rewrite(
+      const JsonEncoder.withIndent('  ').convert(config),
+      id,
+      process.port,
+    );
+  }
+
+  Future<(Uint8List, String)> _verifiedScript(
+    String md5Url,
+    String scriptUrl,
+  ) async {
+    // 摘要对应下载文件的原始字节，先解码再编码会丢掉 UTF-8 BOM。
+    // 两个地址的 CDN 缓存可能在不同时间更新，失配时只重新核对一轮。
+    for (final recheck in [false, true]) {
+      final digest = await _download(md5Url, recheck: recheck);
+      final checksum = RegExp(r'(?:^|[\s=:])([0-9a-fA-F]{32})(?=\s|$)')
+          .firstMatch(utf8.decode(digest, allowMalformed: true).trim())
+          ?.group(1);
+      if (checksum == null) {
+        throw SourceException('猫源 .md5 返回的不是 32 位校验摘要');
+      }
+      final bytes = await _download(scriptUrl, recheck: recheck);
+      final actual = crypto.md5.convert(bytes).toString();
+      if (actual != checksum.toLowerCase()) continue;
+      try {
+        validateCatVodScript(utf8.decode(bytes), scriptUrl);
+      } on FormatException {
+        throw SourceException('猫源 JS 不是有效的 UTF-8 脚本');
+      }
+      return (bytes, actual);
+    }
+    throw SourceException('猫源 JS 与 .md5 校验不一致，已停止加载');
   }
 
   Future<String> invoke(
@@ -494,9 +526,7 @@ class NodeCatVodService {
         dataDir: data.path,
         port: port,
         environment: runtime.environment,
-        sourceHash: crypto.md5
-            .convert(utf8.encode(await script.readAsString()))
-            .toString(),
+        sourceHash: crypto.md5.convert(await script.readAsBytes()).toString(),
       );
     } catch (_) {
       _releasePort(port);
@@ -615,7 +645,7 @@ class NodeCatVodService {
     }
   }
 
-  Future<String> _download(String url) async {
+  Future<Uint8List> _download(String url, {required bool recheck}) async {
     final client = HttpClient()
       ..connectionTimeout = const Duration(seconds: 15)
       ..badCertificateCallback = (certificate, host, port) => false;
@@ -633,7 +663,10 @@ class NodeCatVodService {
             .timeout(const Duration(seconds: 25));
         request.followRedirects = false;
         request.headers.set(HttpHeaders.userAgentHeader, 'okhttp/4.12.0');
-        if (auth != null && current.host == original.host) {
+        if (recheck) {
+          request.headers.set(HttpHeaders.cacheControlHeader, 'no-cache');
+        }
+        if (auth != null && current.origin == original.origin) {
           request.headers.set(HttpHeaders.authorizationHeader, auth);
         }
         final response = await request.close().timeout(
@@ -655,16 +688,14 @@ class NodeCatVodService {
         // Content-Type 仅由上游/CDN 声明，不能作为脚本格式依据。部分猫源会把
         // 完整的 Node bundle 以 image/jpeg 返回；只要后续 MD5 与内容校验通过，
         // 就应按实际字节加载，不能在这里误拒。
-        final bytes = await response
-            .fold<List<int>>(<int>[], (acc, chunk) => acc..addAll(chunk))
+        return await consolidateHttpClientResponseBytes(response)
             .timeout(const Duration(minutes: 2));
-        return utf8.decode(bytes, allowMalformed: true);
       }
       throw SourceException('猫源下载重定向次数过多');
     } on SourceException {
       rethrow;
     } catch (e) {
-      throw SourceException('猫源下载失败：${redactUrl('$e')}');
+      throw SourceException('猫源下载失败：${nodeCatErrorDetail('', '$e')}');
     } finally {
       client.close(force: true);
     }

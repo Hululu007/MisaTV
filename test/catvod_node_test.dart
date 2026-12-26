@@ -143,13 +143,17 @@ void main() {
     expect(
       () => validateCatVodScript(
         '<html></html>',
-        'http://user:secret@example.test/index.js',
+        'http://user:secret@example.test/index.js?token=private-value',
       ),
       throwsA(
         isA<SourceException>().having(
           (e) => e.message,
           'message',
-          allOf(contains('example.test'), isNot(contains('user:secret'))),
+          allOf(
+            contains('example.test'),
+            isNot(contains('user:secret')),
+            isNot(contains('private-value')),
+          ),
         ),
       ),
     );

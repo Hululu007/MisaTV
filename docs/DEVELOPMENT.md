@@ -262,7 +262,7 @@ JVM 里的 jar 蜘蛛（自带 OkHttp）与 JS 蜘蛛的 curl 子进程——这
 | 类型 | 实现要点 |
 | --- | --- |
 | `.js` | QuickJS 在独立 isolate 执行，`req()` 由 curl 子进程提供同步语义；脚本落盘缓存 6 小时，断网回退旧缓存。超时**不能**用 `Isolate.immediate` 强杀（会把原生 runtime 拆掉，之后 native 代码访问已释放内存 → `quickjs_c_bridge.dll` 里 c0000409 闪退），要用 `beforeNextEvent` 等当前原生调用回到事件循环后再终止 |
-| `.js.md5` 猫源 | 不是 QuickJS 脚本，而是 CatVodOpen 的 Node 服务包；先校验 32 位 MD5，再启动 Node，通过 stdio NDJSON 调用 bundle 内的 Fastify `inject()`。Windows 使用随包 Node，macOS 已接入准备脚本但发布 CI 未启用，普通 Android 使用 APK 内 arm64 Node，TV 版不包含 |
+| `.js.md5` 猫源 | 在订阅入口填写可信的 CatVodOpen / CatPaw 地址。按原始脚本字节核对摘要，通过后启动 Node。Dart 通过标准输入输出发送 NDJSON，宿主在本机回环端口读取 `/config`（404 或 405 时尝试 `/full-config`），再调用各站点的 `/spider/` 接口。桌面端可使用随包或本机安装的 Node，普通 Android 使用 APK 内的 ARM64 Node，TV 版不包含该运行时。摘要仅用于检查文件一致性，无法证明来源可信 |
 | `.py` | Windows / macOS 发布包内置 Python 3.11 与 requests/lxml 等依赖。Android 通过 Chaquopy 内置 CPython，64 位用 3.12，32 位电视用 3.11。各平台共用 `assets/python_runner/runner.py`。 |
 | `jar` / DEX | 桌面：随包 JRE 17 + dex2jar，若含 `classes.dex` 先转换，再反射调用 `stubs.jar` 里的 `SpiderRunner`；Android：ART / DexClassLoader，不需要 JRE。dex2jar 对 R8「去掉构造器」的 `NEW` 误译由 `DexJarRepair` 修正 |
 | 加固壳 | Windows / macOS：首次用 unidbg ARM 桥解包，缓存到 `jvm_cache/payloads/<jar>/`；之后用 shell-shim（纯 Java 影子 `DexNative`）加载缓存，不再启动模拟器 |

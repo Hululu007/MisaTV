@@ -394,6 +394,121 @@ module.exports = { start, stop };
     expect(home['class'], hasLength(1));
     expect(home['dartPort'], 0);
   });
+
+  for (final fullOnly in [false, true]) {
+    final scenario = fullOnly
+        ? 'CatPaw 缓存不同步时复核，/config 返回 404 时从 /full-config 导入绝对地址'
+        : 'CatPaw 校验含 BOM 的脚本原始字节，拒绝摘要不符的更新并保留旧进程';
+    test(scenario, () async {
+      final node = await _findNode();
+      if (node == null) {
+        markTestSkipped('测试机未安装 Node.js');
+        return;
+      }
+      final root = await Directory.systemTemp.createTemp(
+        'kniephos-catpaw-port-',
+      );
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      final service = NodeCatVodService.forTesting(root: root, node: node)
+        ..relayBaseUrl = () => 'http://127.0.0.1:9978';
+      final previous = HttpOverrides.current;
+      HttpOverrides.global = null;
+      addTearDown(() async {
+        HttpOverrides.global = previous;
+        await service.dispose();
+        await server.close(force: true);
+        await root.delete(recursive: true);
+      });
+
+      final route = fullOnly ? '/full-config' : '/config';
+      final listen = fullOnly
+          ? '{ port: Number(process.env.DEV_HTTP_PORT), host: process.env.DEV_HTTP_HOST }'
+          : "0, '127.0.0.1'";
+      final source =
+          '''
+let server;
+let reads = 0;
+module.exports.start = () => new Promise((resolve, reject) => {
+  if (process.env.SKIP_DANMU_API_BOOT !== '1') {
+    reject(new Error('missing optional service setting'));
+    return;
+  }
+  server = globalThis.catServerFactory((req, res) => {
+    res.setHeader('content-type', 'application/json');
+    const base = 'http://127.0.0.1:' + server.address().port;
+    if (req.url === '$route') {
+      ++reads;
+      res.end(JSON.stringify({video: {sites: [{
+        key: 'dynamic', name: '本地测试', type: 3, api: base + '/spider/dynamic/3'
+      }]}}));
+    } else if (req.method === 'POST' && req.url === '/spider/dynamic/3/home') {
+      res.end(JSON.stringify({pid: process.pid, reads, cover: base + '/imageProxy'}));
+    } else {
+      res.writeHead(404);
+      res.end('{}');
+    }
+  });
+  server.once('error', reject);
+  server.listen($listen, resolve);
+});
+module.exports.stop = () => new Promise(resolve => server.close(resolve));
+''';
+      var bytes = <int>[
+        if (!fullOnly) ...[0xef, 0xbb, 0xbf],
+        ...utf8.encode(source),
+      ];
+      final checksum = md5.convert(bytes).toString();
+      final rechecks = <String>[];
+      server.listen((request) async {
+        final recheck =
+            request.headers.value(HttpHeaders.cacheControlHeader) == 'no-cache';
+        if (recheck) rechecks.add(request.uri.path);
+        if (request.uri.path == '/index.js.md5') {
+          request.response.write(fullOnly && !recheck ? '0' * 32 : checksum);
+        } else if (request.uri.path == '/index.js') {
+          request.response.add(bytes);
+        } else {
+          request.response.statusCode = HttpStatus.notFound;
+        }
+        await request.response.close();
+      });
+      final url = 'http://127.0.0.1:${server.port}/index.js.md5';
+      final config = jsonDecode(await service.loadConfig(url)) as Map;
+      final site = SourceBean.fromJson(
+        (config['sites'] as List).single as Map<String, dynamic>,
+      );
+      final id = Uri.parse(site.api).host;
+      expect(id, matches(RegExp(r'^[a-f0-9]{32}$')));
+      expect(site.api, 'nodecat://$id/spider/dynamic/3');
+      Future<Map> home() async =>
+          jsonDecode(await service.invoke(site, 'home', const [])) as Map;
+      final initial = await home();
+      expect(initial['reads'], 1);
+      expect(initial['cover'], 'http://127.0.0.1:9978/nodecat/$id/imageProxy');
+      expect(initial['pid'], isPositive);
+      if (fullOnly) {
+        expect(rechecks, ['/index.js.md5', '/index.js']);
+        return;
+      }
+
+      // 服务端始终返回旧摘要，即使重新取链也不能执行或覆盖已缓存的脚本。
+      final cached = File(p.join(root.path, '$id.js'));
+      final before = await cached.readAsBytes();
+      final marker = File(p.join(root.path, 'unexpected-start'));
+      bytes = utf8.encode(
+        "require('node:fs').writeFileSync(${jsonEncode(marker.path)}, 'started');\n$source",
+      );
+      await expectLater(
+        service.loadConfig(url),
+        throwsA(isA<SourceException>()),
+      );
+      expect(await marker.exists(), isFalse);
+      expect(before.take(3), [0xef, 0xbb, 0xbf]);
+      expect(await cached.readAsBytes(), before);
+      expect(rechecks, ['/index.js.md5', '/index.js']);
+      expect((await home())['pid'], initial['pid']);
+    });
+  }
 }
 
 Future<String?> _findNode() async {
