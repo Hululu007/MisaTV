@@ -163,6 +163,12 @@ List<String> externalSeekArgs(String playerId, int seconds) {
   return const [];
 }
 
+/// 等待系统确认进程已创建，以便默认播放器启动失败时能退回内置播放。
+Future<void> startExternalPlayerProcess(String path, List<String> args) async {
+  if (!Platform.isWindows) throw UnsupportedError('当前平台不支持外部播放器');
+  await Process.start(path, args, mode: ProcessStartMode.detached);
+}
+
 /// 拉起外部播放器（分离进程：应用退出不带走播放器）。
 ///
 /// 返回 false 只代表「参数层面就没法启动」（非 Windows / 文件不存在 / 同步抛错）。
@@ -189,10 +195,7 @@ bool launchExternalPlayer(
     return false;
   }
   try {
-    Process.start(path, [
-      ...extraArgs,
-      url,
-    ], mode: ProcessStartMode.detached).then(
+    startExternalPlayerProcess(path, [...extraArgs, url]).then(
       (_) {},
       onError: (Object e) {
         // 以前这里把错误整个吞掉，函数还会返回 true —— UI 认为成功、不回退、

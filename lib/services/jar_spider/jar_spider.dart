@@ -508,8 +508,10 @@ class JarSpiderService {
   /// `payloads/<jar>/index.json` 的内存镜像（className → 已验证可用的包文件名）。
   final Map<String, Map<String, String>> _payloadIndexCache = {};
 
-  /// 同一 jar 的周更只跑一次，避免并发请求同时下载/替换。
-  final Map<String, Future<void>> _jarRefreshLocks = {};
+  /// 启动检查、手动刷新和首次加载共用同一把下载锁。
+  final Map<String, ({Future<File> task, bool force})> _jarRefreshLocks = {};
+  final Map<String, DateTime> _checkedJars = {};
+  final Set<String> _inUseJars = {};
 
   /// 原生解包串行闸门：多个搜索 worker 同时首次命中加固壳时，只允许一只 unidbg
   /// 进程在跑；排队者拿到锁后若 payload 已生成就直接走快路径（避免 3×768m 同时驻留）。
@@ -1427,7 +1429,7 @@ class JarSpiderService {
       // 先试「直接拿池里的空闲 host」：零调用、零等待。
       // 池 key 已经按「是否 AList 登录档」隔离，这里必须带上同一档位，
       // 否则 AList 站永远挑不到自己那一档的 host（硬编码 false 时是死分支）。
-      final raw = await _rawJar(site);
+      final raw = await acquireJar(site);
       final jarKey = p.basenameWithoutExtension(raw.path);
       final warm = _pickWarmServeHost(
         jarKey,
@@ -1728,9 +1730,6 @@ class JarSpiderService {
 
   /// 正在预热的 `/chunk` 地址：同一地址并发点击外部播放器时只发一次探针。
   final Map<String, Future<bool>> _chunkWarmups = {};
-
-  /// 已提示过「声明 md5 与本地内容不一致」的 jar key（同一会话只记一次）。
-  final Set<String> _staleMd5Logged = {};
 
   /// 是否是壳内自带取流服务的本机 `/chunk` 地址。
   static bool isLocalChunkPlayUrl(String url) {
@@ -2211,12 +2210,14 @@ class JarSpiderService {
   }
 
   /// 配置里引用到的所有 JAR 缓存键：优先订阅声明的 md5，否则用 URL 的 md5。
-  Set<String> jarKeysOf(SiteConfig config) {
-    final keys = <String>{};
+  Set<String> jarKeysOf(SiteConfig config) => _jarSpecs(config).keys.toSet();
+
+  Map<String, JarCacheSpec> _jarSpecs(SiteConfig config) {
+    final keys = <String, JarCacheSpec>{};
     final global = config.spider.trim();
     void add(String raw) {
-      final key = JarCacheSpec.parse(raw).key;
-      if (key.isNotEmpty) keys.add(key);
+      final spec = JarCacheSpec.parse(raw);
+      if (spec.key.isNotEmpty) keys[spec.key] = spec;
     }
 
     if (global.isNotEmpty) add(global);
@@ -2233,8 +2234,16 @@ class JarSpiderService {
   ///
   /// 播放中的 JAR 会被 Windows 锁住，删不掉就留到下次启动再清；这里只删
   /// 形如 32 位 md5 的缓存项，不会碰其他文件。
-  Future<void> purgeJarCaches(Set<String> keepKeys) async {
+  Future<void> purgeJarCaches(Set<String> configuredKeys) async {
     final root = (await _cacheDir()).path;
+    final jars = Directory(p.join(root, 'jars'));
+    final keepKeys = {
+      for (final key in configuredKeys)
+        JarCacheEntry.read(jars, key).versionKey,
+      // 旧进程还可能通过旧路径加载资源，已使用过的版本下次启动再清理。
+      for (final key in _inUseJars)
+        if (configuredKeys.contains(key.split('.').first)) key,
+    };
     for (final poolKey in _servePools.keys.toList()) {
       if (keepKeys.contains(poolKey.split('|').first)) continue;
       await _closeServePool(poolKey);
@@ -2251,6 +2260,18 @@ class JarSpiderService {
       for (final entity in dir.listSync()) {
         if (entity is! File) continue;
         final base = p.basenameWithoutExtension(entity.path);
+        if (_jarRefreshLocks.containsKey(base.split('.').first)) continue;
+        if (name == 'jars' &&
+            base.endsWith('.jar') &&
+            p.extension(entity.path) == '.checked') {
+          final owner = p.basenameWithoutExtension(base);
+          if (_isJarKey(owner) && !configuredKeys.contains(owner)) {
+            try {
+              entity.deleteSync();
+            } catch (_) {}
+          }
+          continue;
+        }
         final key = name == 'converted'
             ? _convertedKeyOf(base)
             : (_isJarKey(base) ? base : '');
@@ -2276,201 +2297,204 @@ class JarSpiderService {
     }
   }
 
-  bool _isJarKey(String key) => RegExp(r'^[0-9a-f]{32}$').hasMatch(key);
+  bool _isJarKey(String key) =>
+      RegExp(r'^[0-9a-f]{32}(?:\.[0-9a-f]{32})?$').hasMatch(key);
 
   /// `converted/` 里可能是带版本号的产物（`<key>.v1`），取出原始 key。
   String _convertedKeyOf(String base) {
-    final m = RegExp(r'^([0-9a-f]{32})(?:\.v\d+)?$').firstMatch(base);
+    final m = RegExp(r'^([0-9a-f]{32}(?:\.[0-9a-f]{32})?)(?:\.v\d+)?$')
+        .firstMatch(base);
     return m?.group(1) ?? '';
   }
 
-  Future<File> _rawJar(SourceBean site) async {
+  /// 只对以前用过的远程包回源。按订阅键去重，限制大订阅的并发量。
+  /// 启动时可用 ETag 走 304，手动刷新则绕过可能过期的验证器。
+  Future<void> refreshCachedJars(SiteConfig config, {bool force = true}) async {
+    final specs = _jarSpecs(config).values.where(
+      (spec) =>
+          spec.url.startsWith('https://') || spec.url.startsWith('http://'),
+    );
+    if (specs.isEmpty) return;
+    final dir = Directory(p.join((await _cacheDir()).path, 'jars'));
+    if (!dir.existsSync()) return;
+    final pending = specs.iterator;
+    Future<void> worker() async {
+      while (pending.moveNext()) {
+        final spec = pending.current;
+        if (!force && _checkedJars.containsKey(spec.key)) continue;
+        if (!JarCacheEntry.read(dir, spec.key).file.existsSync()) continue;
+        try {
+          await _acquire(spec, dir, refresh: true, force: force);
+        } catch (_) {
+          AppLog.w('jar', '订阅刷新未能更新 JAR，保留原包');
+        }
+      }
+    }
+
+    await Future.wait([worker(), worker()]);
+  }
+
+  /// Android 的本地加载器只接受含 classes.dex 的包。
+  bool get requiresDex => false;
+
+  /// 桌面和 Android 共用远程包、版本标记及刷新锁。
+  Future<File> acquireJar(SourceBean site) async {
     final spec = JarCacheSpec.parse(
       site.jar.trim().isNotEmpty ? site.jar : globalJar,
     );
-    final url = spec.url;
-    if (url.isEmpty) {
+    if (spec.url.isEmpty) {
       throw SourceException('该源没有配置 JAR 地址（站点 jar 与订阅 spider 都为空）');
     }
-    final expectMd5 = spec.md5;
-    final key = spec.key;
     final dir = Directory(p.join((await _cacheDir()).path, 'jars'));
     dir.createSync(recursive: true);
-    final file = File(p.join(dir.path, '$key.jar'));
+    final file = await _acquire(spec, dir);
+    _inUseJars.add(p.basenameWithoutExtension(file.path));
+    return file;
+  }
 
-    if (file.existsSync() && file.lengthSync() > 1024) {
-      final actual = await _fileMd5(file);
-      final md5Matches = expectMd5.isEmpty || actual == expectMd5;
-      // md5 只作为缓存键和可比对信息：CDN 会在不改内容语义的情况下重新打包，
-      // 实测同一 URL 每次下载长度相同但 md5 不同。声明 md5 对不上时，
-      // 只要本地文件是有效 JAR 就继续用，避免每次启动重复下载。
-      final valid = md5Matches || await _looksLikeSpiderJar(file);
-      if (valid) {
-        if (!md5Matches && _staleMd5Logged.add(key)) {
-          AppLog.i(
-            'jar',
-            '声明 md5 与本地 JAR 不一致，文件结构有效，沿用缓存 '
-                '${redactUrl(url)}',
-          );
-        }
-        // 声明了 md5 的 jar 内容固定；本地 jar 也不做周更。
-        if (expectMd5.isNotEmpty || url.startsWith('file://')) return file;
-        // 无 md5 的远程 jar：最多每 7 天检查一次更新；失败保留旧 jar。
-        final stamp = File('${file.path}.checked');
-        if (_jarCheckFresh(stamp)) return file;
-        final pending = _jarRefreshLocks[key];
-        if (pending != null) {
-          await pending;
-          return file;
-        }
-        final lock = Completer<void>();
-        _jarRefreshLocks[key] = lock.future;
-        try {
-          final oldDigest = await _fileMd5(file);
-          final fresh = File('${file.path}.refresh');
-          try {
-            await _downloadJarWithFallbacks(url, fresh, expectMd5);
-            final newDigest = await _fileMd5(fresh);
-            if (file.existsSync()) {
-              try {
-                file.deleteSync();
-              } catch (_) {
-                if (fresh.existsSync()) fresh.deleteSync();
-                _touchJarStamp(stamp);
-                return file;
-              }
-            }
-            fresh.renameSync(file.path);
-            _touchJarStamp(stamp);
-            if (oldDigest != newDigest) await _invalidateJarArtifacts(key);
-            return file;
-          } catch (_) {
-            if (fresh.existsSync()) {
-              try {
-                fresh.deleteSync();
-              } catch (_) {
-                // 忽略临时文件清理失败
-              }
-            }
-            _touchJarStamp(stamp);
-            return file;
-          }
-        } finally {
-          _jarRefreshLocks.remove(key);
-          if (!lock.isCompleted) lock.complete();
-        }
-      }
-      // 缓存是坏包：删掉重下，否则每次都会拿它去校验。
-      try {
-        file.deleteSync();
-      } catch (_) {
-        // 被占用时保留，后面写新文件会失败并给出提示
-      }
+  Future<File> _acquire(
+    JarCacheSpec spec,
+    Directory dir, {
+    bool refresh = false,
+    bool force = false,
+  }) async {
+    final key = spec.key;
+    final pending = _jarRefreshLocks[key];
+    if (pending != null && force && !pending.force) {
+      // 自动检查可能使用过期的 ETag，不能把用户手动刷新吞掉。
+      // 等自动检查释放锁后再合并同批的手动刷新。
+      await pending.task;
+      return _acquire(spec, dir, refresh: true, force: true);
     }
+    final entry = JarCacheEntry.read(dir, key);
+    final job =
+        pending ??
+        (
+          task: _readOrDownload(spec, entry, refresh: refresh, force: force)
+              .whenComplete(() {
+                _jarRefreshLocks.remove(key);
+              }),
+          force: force,
+        );
+    _jarRefreshLocks[key] = job;
+    if (!refresh &&
+        entry.file.existsSync() &&
+        entry.file.lengthSync() >= 1024) {
+      // 弱网下不要让后台检查拖住已经可用的本地播放。下载任务保留锁直到完成。
+      return job.task.timeout(
+        const Duration(seconds: 1),
+        onTimeout: () => entry.file,
+      );
+    }
+    return job.task;
+  }
 
-    if (url.startsWith('file://')) {
-      final local = File(filePathOf(url));
+  Future<File> _readOrDownload(
+    JarCacheSpec spec,
+    JarCacheEntry entry, {
+    required bool refresh,
+    required bool force,
+  }) async {
+    final file = entry.file;
+    final cached = file.existsSync() && file.lengthSync() >= 1024;
+    if (spec.url.startsWith('file://')) {
+      if (cached) return file;
+      final local = File(filePathOf(spec.url));
       if (!local.existsSync()) {
         throw SourceException('本地 JAR 不存在：${local.path}');
       }
-      local.copySync(file.path);
-      return file;
+      return local.copy(file.path);
     }
-
-    // 同一 jar 可能被多个站点同时触发（首页 / 搜索并发）：只允许一个下载任务，
-    // 其余等待后直接复用，避免多个请求同时写同一个 `.part` 临时文件。
-    final pendingDownload = _jarRefreshLocks[key];
-    if (pendingDownload != null) {
-      await pendingDownload;
-      return _rawJar(site);
-    }
-    final downloadLock = Completer<void>();
-    _jarRefreshLocks[key] = downloadLock.future;
-    try {
-      // 等锁期间另一个调用可能已经下载完成。
-      if (file.existsSync() && file.lengthSync() > 1024) {
-        final actual = await _fileMd5(file);
-        if (expectMd5.isEmpty ||
-            actual == expectMd5 ||
-            await _looksLikeSpiderJar(file)) {
-          return file;
-        }
+    if (cached && !refresh) {
+      // 未开启自动订阅刷新、后来切换的仓，在本次会话首次使用时也检查一次。
+      final checked = _checkedJars[spec.key];
+      if (checked != null &&
+          DateTime.now().difference(checked) < const Duration(days: 7)) {
+        return file;
       }
-      if (await spec.reuseLegacyFile(file)) return file;
-      await _downloadJarWithFallbacks(
-        url,
-        file,
-        expectMd5,
-        acceptValidOnMd5Mismatch: true,
-      );
-      return file;
-    } finally {
-      _jarRefreshLocks.remove(key);
-      if (!downloadLock.isCompleted) downloadLock.complete();
     }
-  }
-
-  static const _jarRefreshInterval = Duration(days: 7);
-
-  bool _jarCheckFresh(File stamp) {
-    if (!stamp.existsSync()) return false;
-    return DateTime.now().difference(stamp.lastModifiedSync()) <
-        _jarRefreshInterval;
-  }
-
-  void _touchJarStamp(File stamp) {
-    try {
-      stamp.writeAsStringSync(DateTime.now().toIso8601String());
-    } catch (_) {
-      // 时间戳写不进去不影响播放；下次会重新检查
-    }
-  }
-
-  /// jar 内容变了：作废转换产物、加固壳 payload 与内存索引，下次调用重新生成。
-  Future<void> _invalidateJarArtifacts(String key) async {
-    _converted.remove(key);
-    _payloadIndexCache.remove(key);
-    _brokenPayloads.removeWhere(
-      (path) => path.contains(
-        '${p.separator}payloads${p.separator}$key${p.separator}',
-      ),
+    if (!cached && await spec.reuseLegacyFile(file)) return file;
+    final fresh = File(
+      '${file.path}.$pid.${DateTime.now().microsecondsSinceEpoch}.refresh',
     );
     try {
-      final root = await _cacheDir();
-      final converted = Directory(p.join(root.path, 'converted'));
-      if (converted.existsSync()) {
-        for (final entity in converted.listSync()) {
-          if (entity is! File) continue;
-          if (_convertedKeyOf(p.basenameWithoutExtension(entity.path)) == key ||
-              p.basename(entity.path).startsWith('$key.')) {
-            try {
-              entity.deleteSync();
-            } catch (_) {
-              // 被占用时忽略
-            }
+      final etag = await _downloadJarWithFallbacks(
+        spec.url,
+        fresh,
+        spec.md5,
+        refreshing: cached,
+        etag: cached && !force ? entry.etag : '',
+      );
+      _checkedJars[spec.key] = DateTime.now();
+      if (etag == null) {
+        entry.publish(); // HTTP 304，只更新时间戳。
+        return file;
+      }
+      final digest = await _fileMd5(fresh);
+      final changed = cached && digest != await _fileMd5(file);
+      final next = JarCacheEntry(
+        entry.directory,
+        spec.key,
+        revision: changed || entry.revision.isNotEmpty ? digest : '',
+        etag: etag,
+      );
+      if (!cached || changed) {
+        // 不能先删除正在用的旧文件。所有派生缓存及加载器均按新文件名隔离。
+        fresh.renameSync(next.file.path);
+      }
+      next.publish();
+      if (changed) {
+        for (final key in _servePools.keys.toList()) {
+          if (key.split('|').first == entry.versionKey) {
+            await _closeServePool(key);
           }
         }
+        _warmed.clear();
+        _alistReady.clear();
+        _alistSkipped.clear();
+        _scanSourceKey = null;
+        AppLog.i('jar', '已切换到新版 JAR ${spec.key}');
       }
-      final payloads = Directory(p.join(root.path, 'payloads', key));
-      if (payloads.existsSync()) payloads.deleteSync(recursive: true);
+      return next.file;
     } catch (_) {
-      // 缓存清理失败不影响重新下载后的运行
+      if (!cached) rethrow;
+      _checkedJars[spec.key] = DateTime.now();
+      AppLog.w('jar', '检查更新失败，继续使用本地 JAR ${spec.key}');
+      return file;
+    } finally {
+      try {
+        if (fresh.existsSync()) fresh.deleteSync();
+      } catch (_) {}
     }
   }
 
-  Future<void> _downloadJarWithFallbacks(
+  /// 返回源站的 ETag（没有时为空），304 则返回 null。
+  Future<String?> _downloadJarWithFallbacks(
     String url,
     File dest,
     String expectMd5, {
-
-    /// 声明的 md5 与源站实际内容不一致时，若文件本身是有效 JAR 仍然采用。
-    /// 很多订阅的 md5 是作者打包时的旧值，CDN 每次重打包都会变
-    /// （实测同一 URL 多次下载长度相同但 md5 不同），严格校验会导致
-    /// 每次启动都重新下载、最后还加载失败。
-    bool acceptValidOnMd5Mismatch = false,
+    required bool refreshing,
+    required String etag,
   }) async {
-    // GitHub raw 被墙时优先走 jsDelivr；注意有的 spider 是 jar 改名成 .txt 的。
-    final targets = <String>[...githubMirrorUrls(url), url];
+    // 已有缓存直接向原站验证，避免把镜像的旧版本误当更新；失败保留本地包。
+    if (refreshing) {
+      return _downloadJar(
+        url,
+        dest,
+        expectMd5,
+        '',
+        etag: etag,
+        refreshing: true,
+      );
+    }
+    final targets = <String>[
+      ...githubMirrorUrls(url),
+      url,
+      if (requiresDex && url.startsWith('https://github.com/')) ...[
+        'https://ghfast.top/$url',
+        'https://gh-proxy.com/$url',
+      ],
+    ];
     // http 源额外试一次 https：部分网络会拦截明文 HTTP。
     final parsed = Uri.tryParse(url);
     if (parsed != null && parsed.scheme == 'http') {
@@ -2490,15 +2514,14 @@ class JarSpiderService {
         final tag = mode.useDoh ? 'DoH ' : '';
         for (var round = 0; round < 2; round++) {
           try {
-            await _downloadJar(
+            final validator = await _downloadJar(
               target,
               dest,
               expectMd5,
               mode.useProxy ? proxy : '',
               useDoh: mode.useDoh,
-              acceptValidOnMd5Mismatch: acceptValidOnMd5Mismatch,
             );
-            return;
+            return target == url ? validator : '';
           } on _JarChecksumException catch (e) {
             errors.add(e.message);
             // 校验失败多半是下到了错误页，重连再试一次
@@ -2515,7 +2538,7 @@ class JarSpiderService {
             errors.add('${tag}TLS 握手失败（${e.message}）');
             // 部分源站使用系统根证书链不全的证书，正常校验会直接失败；
             // 只对 JAR 下载改用宽松 TLS 再试一次，别让整份订阅的站点全挂。
-            if (!mode.useDoh) {
+            if (!mode.useDoh && !requiresDex) {
               try {
                 AppLog.w(
                   'jar',
@@ -2527,9 +2550,8 @@ class JarSpiderService {
                   expectMd5,
                   mode.useProxy ? proxy : '',
                   allowBadCert: true,
-                  acceptValidOnMd5Mismatch: acceptValidOnMd5Mismatch,
                 );
-                return;
+                return '';
               } on _JarChecksumException catch (retry) {
                 errors.add('证书宽松重试：${retry.message}');
                 break;
@@ -2565,17 +2587,18 @@ class JarSpiderService {
     throw SourceException('JAR 下载失败${host.isEmpty ? '' : '（$host）'}：$detail');
   }
 
-  Future<void> _downloadJar(
+  Future<String?> _downloadJar(
     String url,
     File file,
     String expectMd5,
     String proxy, {
     bool useDoh = false,
     bool allowBadCert = false,
-    bool acceptValidOnMd5Mismatch = false,
+    bool refreshing = false,
+    String etag = '',
   }) async {
     final client = HttpClient();
-    client.connectionTimeout = const Duration(seconds: 20);
+    client.connectionTimeout = Duration(seconds: refreshing ? 5 : 20);
     client.idleTimeout = const Duration(seconds: 20);
     if (allowBadCert) {
       client.badCertificateCallback = (cert, host, port) => true;
@@ -2598,13 +2621,20 @@ class JarSpiderService {
       // 关掉压缩，才能用 content-length 判断是否下完整。
       req.headers.set('Accept-Encoding', 'identity');
       req.headers.set('Cache-Control', 'no-cache');
+      if (etag.isNotEmpty) req.headers.set(HttpHeaders.ifNoneMatchHeader, etag);
       // WebDAV / 坚果云订阅把账号密码写在地址里，jar 与订阅同源同权限：
       // `HttpClient` 不会自动把 `Uri.userInfo` 转成请求头，不补这一步会 401。
       final auth = AppHttp.authHeadersOf(targetUri);
       if (auth.isNotEmpty) {
         req.headers.set('Authorization', auth['authorization']!);
       }
-      final res = await req.close().timeout(const Duration(seconds: 30));
+      final res = await req.close().timeout(
+        Duration(seconds: refreshing ? 8 : 30),
+      );
+      if (res.statusCode == HttpStatus.notModified && etag.isNotEmpty) {
+        await res.drain<void>();
+        return null;
+      }
       if (res.statusCode != 200) {
         await res.drain<void>();
         throw SourceException('HTTP ${res.statusCode}');
@@ -2613,7 +2643,9 @@ class JarSpiderService {
       final sink = tmp.openWrite();
       var received = 0;
       try {
-        await for (final chunk in res.timeout(const Duration(seconds: 60))) {
+        await for (final chunk in res.timeout(
+          Duration(seconds: refreshing ? 8 : 60),
+        )) {
           sink.add(chunk);
           received += chunk.length;
         }
@@ -2625,18 +2657,18 @@ class JarSpiderService {
         throw SourceException('下载不完整（$received/$expected 字节）');
       }
       if (received < 1024) throw SourceException('内容过小，源可能已失效');
+      if (!await _looksLikeSpiderJar(tmp)) {
+        throw const _JarChecksumException('下载内容不是有效的蜘蛛 JAR');
+      }
       if (expectMd5.isNotEmpty && await _fileMd5(tmp) != expectMd5) {
-        if (!acceptValidOnMd5Mismatch || !await _looksLikeSpiderJar(tmp)) {
-          throw const _JarChecksumException('md5 校验不通过');
-        }
         AppLog.w(
           'jar',
           'JAR 声明 md5 与源站内容不一致，文件结构有效，按实际内容使用 '
               '${redactUrl(url)}',
         );
       }
-      if (file.existsSync()) file.deleteSync();
       tmp.renameSync(file.path);
+      return res.headers.value(HttpHeaders.etagHeader) ?? '';
     } on SourceException {
       rethrow;
     } on _JarChecksumException {
@@ -2773,7 +2805,14 @@ class JarSpiderService {
   /// 用来在声明 md5 与源站不一致时区分「源站重新打包」和「下到了错误页」。
   Future<bool> _looksLikeSpiderJar(File file) async {
     try {
-      return isSpiderJarBytes(file.readAsBytesSync());
+      final bytes = await file.readAsBytes();
+      if (requiresDex) {
+        return ZipDecoder()
+            .decodeBytes(bytes)
+            .files
+            .any((e) => e.isFile && e.name == 'classes.dex');
+      }
+      return isSpiderJarBytes(bytes);
     } catch (_) {
       return false;
     }
@@ -2927,8 +2966,7 @@ class JarSpiderService {
     return real.path;
   }
 
-  Future<String> _jarFor(SourceBean site) async {
-    final raw = await _rawJar(site);
+  Future<String> _jarFor(File raw) async {
     final key = p.basenameWithoutExtension(raw.path);
     final cached = _converted[key];
     if (cached != null && File(cached).existsSync()) return cached;
@@ -3471,7 +3509,7 @@ class JarSpiderService {
     for (final dir in dirs) {
       if (out.length >= _payloadMaxCandidates) break;
       final dirKey = p.basename(dir.path);
-      if (dirKey == key) continue;
+      if (dirKey.split('.').first == key.split('.').first) continue;
       if (!dir.existsSync()) continue;
       final index = await _payloadIndex(dirKey);
       final files =
@@ -4223,7 +4261,7 @@ class JarSpiderService {
     await runtime.ensureShims();
     await _syncCreds(site);
 
-    final raw = await _rawJar(site);
+    final raw = await acquireJar(site);
     final key = p.basenameWithoutExtension(raw.path);
     final hasSo = await _jarHasSo(raw);
     final interactiveLogin = method == 'alistLogin';
@@ -4252,7 +4290,7 @@ class JarSpiderService {
       }
     }
 
-    final jar = await _jarFor(site);
+    final jar = await _jarFor(raw);
     final ext = enrichSpiderExt(site.ext, driveTokens?.call() ?? const {});
     final spiderDir = p.join((await _cacheDir()).path, 'spider');
 
@@ -4884,7 +4922,7 @@ class JarSpiderService {
       if (_jarHasAowu(className)) rethrow;
       File? raw;
       try {
-        raw = await _rawJar(site);
+        raw = await acquireJar(site);
       } catch (_) {
         raw = null;
       }

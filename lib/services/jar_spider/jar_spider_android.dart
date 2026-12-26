@@ -88,6 +88,9 @@ class JarSpiderAndroidService extends JarSpiderService {
   // jar 取件（精简版：下载并缓存，校验结构）
   // ---------------------------------------------------------------------------
 
+  @override
+  bool get requiresDex => true;
+
   String _jarUrlOf(SourceBean site) {
     final raw = site.jar.trim().isNotEmpty ? site.jar.trim() : globalJar.trim();
     if (raw.isEmpty) return '';
@@ -117,6 +120,7 @@ class JarSpiderAndroidService extends JarSpiderService {
     if (url.isEmpty) {
       throw SourceException('该源没有配置 JAR 地址（站点 jar 与订阅 spider 都为空）');
     }
+    if (!url.startsWith('file://')) return acquireJar(site);
     final key = crypto.md5.convert(utf8.encode(url)).toString();
     final dir = await _cacheDir();
     final file = File(p.join(dir.path, '$key.jar'));
@@ -124,89 +128,15 @@ class JarSpiderAndroidService extends JarSpiderService {
 
     // file:// 不是网络地址，不能交给 HttpClient。安卓本地包先校验并复制到
     // 应用缓存，再交给 DexClassLoader；这样源目录被移动/删除也不会影响已导入的源。
-    if (url.startsWith('file://')) {
-      final pending = _downloading[key];
-      if (pending != null) {
-        await pending;
-        return file;
-      }
-      final task = stageLocalJarForAndroid(url, file);
-      _downloading[key] = task;
-      try {
-        return await task;
-      } finally {
-        _downloading.remove(key);
-      }
-    }
-
     final pending = _downloading[key];
-    if (pending != null) {
-      await pending;
-      return file;
-    }
-    final task = _download(url, file);
+    if (pending != null) return pending;
+    final task = stageLocalJarForAndroid(url, file);
     _downloading[key] = task;
     try {
       return await task;
     } finally {
       _downloading.remove(key);
     }
-  }
-
-  Future<File> _download(String url, File dest) async {
-    final targets = <String>[
-      url,
-      url.replaceFirst(
-        RegExp(r'https?://github\.com/'),
-        'https://ghfast.top/https://github.com/',
-      ),
-      url.replaceFirst(
-        RegExp(r'https?://github\.com/'),
-        'https://gh-proxy.com/https://github.com/',
-      ),
-    ];
-    for (final target in targets.toSet()) {
-      try {
-        final client = HttpClient();
-        final targetUri = Uri.parse(target);
-        final req = await client.getUrl(targetUri);
-        req.headers.set('User-Agent', 'okhttp/4.12.0');
-        req.headers.set('Accept', '*/*');
-        req.headers.set('Accept-Encoding', 'identity');
-        // 与桌面端一致：WebDAV 订阅的 jar 同源，需要地址里内嵌的 Basic Auth。
-        final auth = AppHttp.authHeadersOf(targetUri);
-        if (auth.isNotEmpty) {
-          req.headers.set('Authorization', auth['authorization']!);
-        }
-        final res = await req.close().timeout(const Duration(seconds: 30));
-        if (res.statusCode != 200) {
-          await res.drain<void>();
-          client.close(force: true);
-          continue;
-        }
-        final tmp = File('${dest.path}.part');
-        final sink = tmp.openWrite();
-        await for (final chunk in res) {
-          sink.add(chunk);
-        }
-        await sink.close();
-        client.close(force: true);
-        if (tmp.lengthSync() < 1024) {
-          tmp.deleteSync();
-          continue;
-        }
-        if (!isSpiderJarBytes(tmp.readAsBytesSync())) {
-          tmp.deleteSync();
-          continue;
-        }
-        if (dest.existsSync()) dest.deleteSync();
-        tmp.renameSync(dest.path);
-        return dest;
-      } catch (_) {
-        // 试下一个镜像
-      }
-    }
-    throw SourceException('JAR 下载失败：${Uri.parse(url).host}');
   }
 
   // ---------------------------------------------------------------------------

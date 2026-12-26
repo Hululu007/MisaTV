@@ -6,6 +6,9 @@
     <uses-feature android:name="android.hardware.wifi" android:required="false" />
 
     <application android:banner="@drawable/tv_banner">
+        <receiver
+            android:name="com.kniephos.kniephos.TvUpdateInstaller"
+            android:exported="false" />
         <!-- 保留 main 清单的 LAUNCHER，另给 Android TV 桌面一个入口。 -->
         <activity android:name="com.kniephos.kniephos.MainActivity" android:exported="true">
             <intent-filter>

@@ -1,5 +1,4 @@
 import 'dart:async';
-import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/gestures.dart';
@@ -12,7 +11,6 @@ import '../../app.dart';
 import '../../core/app_variant.dart';
 import '../../core/logging/app_log.dart';
 import '../../core/logging/log_redact.dart';
-import '../../core/net/proxy_runtime.dart';
 import '../../core/platform/sleep_inhibitor.dart';
 import '../../core/platform/window_service.dart';
 import '../../core/utils/text_utils.dart';
@@ -28,7 +26,8 @@ import '../../services/live/live_ua_policy.dart';
 import '../../services/live/tvbus.dart';
 import '../../services/live_service.dart';
 import '../../services/boss_key/boss_key_service.dart';
-import '../../services/relay/local_relay.dart';
+import '../../services/live/live_stream.dart';
+import '../widgets/web_sniffer.dart';
 import '../../services/diagnostics/play_diagnosis.dart';
 import '../widgets/play_diagnosis_panel.dart';
 import '../widgets/hover_marquee_text.dart';
@@ -80,6 +79,8 @@ class LivePlayerPage extends StatefulWidget {
 class _LivePlayerPageState extends State<LivePlayerPage>
     with SingleTickerProviderStateMixin {
   VideoPlayerController? _controller;
+  LiveStreamSession? _streamSession;
+  bool _allowPlaylistProxy = false;
   Size? _lastVideoSize;
   late final AnimationController _fsAnim;
   late LiveLine _line = widget.initialLine;
@@ -426,95 +427,35 @@ class _LivePlayerPageState extends State<LivePlayerPage>
     }
   }
 
-  /// 无扩展名的 http(s) 直播地址（如 `live.php?id=...`）通常 302 到真正的
-  /// `.m3u8`。官方 ExoPlayer 按**原始 URL** 的路径后缀推断容器类型，
-  /// `live.php` 会被当成普通渐进式文件，拿到 HLS 清单后立刻报 "Source error"。
-  /// 这里先在 Dart 侧跟完重定向，把最终地址交给播放器，HLS 才能被正确识别。
-  /// 任何异常都静默回退原地址，不改变原有播放路径。
-  Future<String> _resolveFinalUrl(
-    String url,
-    Map<String, String> headers,
-  ) async {
-    final uri = Uri.tryParse(url);
-    if (uri == null || (uri.scheme != 'http' && uri.scheme != 'https')) {
-      return url;
-    }
-    const known = <String>[
-      '.m3u8',
-      '.m3u',
-      '.mpd',
-      '.flv',
-      '.ts',
-      '.mp4',
-      '.mkv',
-      '.avi',
-      '.mov',
-      '.m4a',
-      '.mp3',
-      '.aac',
-      '.ism',
-    ];
-    final path = uri.path.toLowerCase();
-    if (known.any(path.endsWith)) return url;
-
-    var current = uri;
-    for (var hop = 0; hop < 3; hop++) {
-      // 不自动跟随重定向：只取 Location，由我们自己逐跳解析。
-      // followRedirects 是 HttpClientRequest 的属性，不在 HttpClient 上。
-      final client = HttpClient()
-        ..connectionTimeout = const Duration(seconds: 4);
-      try {
-        final req = await client
-            .getUrl(current)
-            .timeout(const Duration(seconds: 4));
-        req.followRedirects = false;
-        for (final entry in headers.entries) {
-          final name = entry.key.toLowerCase();
-          // 这几个由 HttpClient 自己管理，手动写会抛异常。
-          if (name == 'host' ||
-              name == 'connection' ||
-              name == 'content-length') {
-            continue;
-          }
-          try {
-            req.headers.set(entry.key, entry.value);
-          } catch (_) {
-            // 个别保留头不让写，忽略即可，不影响取 Location。
-          }
-        }
-        final resp = await req.close().timeout(const Duration(seconds: 4));
-        final location = resp.headers.value('location');
-        final status = resp.statusCode;
-        if (status < 300 ||
-            status >= 400 ||
-            location == null ||
-            location.isEmpty) {
-          break;
-        }
-        final next = Uri.tryParse(location);
-        final resolved = (next != null && next.hasScheme)
-            ? next
-            : current.resolve(location);
-        if (resolved.toString() == current.toString()) break;
-        current = resolved;
-        // 已经拿到带流媒体后缀的真实地址就停，别再多消耗一次取流请求。
-        if (known.any(current.path.toLowerCase().endsWith)) break;
-      } catch (_) {
-        break;
-      } finally {
-        client.close(force: true);
-      }
-    }
-    final result = current.toString();
-    if (result != url) {
-      AppLog.i('live', '直播重定向取址 ${redactUrl(url)} -> ${redactUrl(result)}');
-    }
-    return result;
+  Future<bool> _confirmLiveProxy() async {
+    if (_allowPlaylistProxy) return true;
+    final allow = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('使用直播单提供的代理？'),
+        content: const Text(
+          '此直播单的部分线路需要通过第三方 SOCKS5 代理播放。代理可看到访问目标及未加密的直播内容。仅在信任该直播单时允许。本次退出播放器后失效。',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('本次允许'),
+          ),
+        ],
+      ),
+    );
+    return _allowPlaylistProxy = allow == true;
   }
 
   /// 原生播放器的异常信息是英文且不可操作，转成能直接照做的中文提示。
   String _friendlyError(Object error) {
-    final raw = error.toString();
+    if (error is SourceException) return error.message;
+    if (error is TimeoutException) return '直播线路连接超时，请换一条线路重试';
+    final raw = redactQueryValues(error.toString());
     if (raw.contains('Source error') || raw.contains('VideoError')) {
       return '该线路无法播放：源已失效，或地址格式不被播放器识别。\n'
           '可点「线路」换一条，或检查该直播源的 UA / Referer 设置。';
@@ -563,8 +504,7 @@ class _LivePlayerPageState extends State<LivePlayerPage>
     AppLog.i(
       'live',
       '打开直播 ${_channel.name} scheme=${Uri.tryParse(cleanUrl)?.scheme} '
-          'ua=${headers['User-Agent'] ?? ''} ref=${headers['Referer'] ?? ''} '
-          'url=${redactUrl(cleanUrl)}',
+          'headers=${headers.keys.join(',')}',
     );
     _lineRecorded = false;
     final seq = ++_openSeq;
@@ -601,10 +541,15 @@ class _LivePlayerPageState extends State<LivePlayerPage>
     _controller = null;
     old?.removeListener(_onPlayerValue);
     _retireVideo(old);
+    unawaited(_streamSession?.close());
+    final session = _streamSession = LiveStreamSession();
     var attemptInitialized = false;
     try {
       // TVBus P2P：频道地址是 tvbus://，交给 Go 引擎换成它自己起的本地 HLS。
       if (cleanUrl.startsWith('tvbus://')) {
+        if (!TvBusService.instance.supported) {
+          throw SourceException('TVBus 需要 ARM64 安卓设备和匹配的引擎，当前设备可改用 HTTP 线路');
+        }
         final core = widget.bean.core;
         if (core == null || !core.hasEngine) {
           throw SourceException('该直播源没有配置 TVBus 引擎（core.so）');
@@ -628,25 +573,25 @@ class _LivePlayerPageState extends State<LivePlayerPage>
         if (seq != _openSeq || !mounted) return;
         AppLog.i('live', '蜘蛛直播取址 ${redactUrl(cleanUrl)}');
       }
-      // 无扩展名地址（live.php 这类）常 302 到真实 .m3u8；官方播放器按原始
-      // 后缀推断容器类型会当成普通文件，直接报 Source error。先跟完重定向。
-      cleanUrl = await _resolveFinalUrl(cleanUrl, headers);
-      if (seq != _openSeq || !mounted) return;
-      // 最终地址可能落在别的 CDN host，按它再解一次自定义直播 UA 规则。
-      applyLiveStreamUa(headers, cleanUrl);
-      // 原生播放器不读 Dart 的代理覆盖，启用内置代理时把远端流包进本机中继。
-      final uri = Uri.tryParse(cleanUrl);
-      final viaRelay =
-          ProxyRuntime.instance.enabled &&
-          uri != null &&
-          (uri.scheme == 'http' || uri.scheme == 'https') &&
-          !ProxyRuntime.isLocalHost(uri.host);
-      final target = viaRelay
-          ? LocalRelay.instance.playUrl(cleanUrl, headers: headers)
-          : cleanUrl;
-      if (viaRelay) {
-        AppLog.i('live', '经中继/代理打开直播 ${redactUrl(cleanUrl)}');
+      final prepared = await session.prepare(
+        cleanUrl,
+        headers: headers,
+        sniff: (page) => sniffWebMedia(
+          context,
+          page,
+          click: _channel.click,
+          headers: headers,
+        ),
+        allowProxy: (_) => _confirmLiveProxy(),
+        hlsHint:
+            _channel.format.toLowerCase().contains('mpegurl') ||
+            const {'m3u8', 'hls'}.contains(_channel.format.toLowerCase()),
+      );
+      if (seq != _openSeq || !mounted) {
+        cancelStale();
+        return;
       }
+      final viaRelay = session.relaying;
       if (diag != null) {
         diag.stageEnd(PlayStage.link);
         if (viaRelay) {
@@ -662,8 +607,9 @@ class _LivePlayerPageState extends State<LivePlayerPage>
         diag.stageUnknown(PlayStage.resolve);
       }
       final controller = VideoPlayerController.networkUrl(
-        Uri.parse(target),
-        httpHeaders: viaRelay ? const {} : headers,
+        Uri.parse(prepared.url),
+        httpHeaders: prepared.headers,
+        formatHint: prepared.hls ? VideoFormat.hls : null,
         // 安卓走 SurfaceView（平台视图）：独立显示层，由 SurfaceFlinger 直接
         // 合成，帧率与屏幕刷新同步、不撕裂；纹理模式既掉帧又会撕裂。
         viewType: defaultTargetPlatform == TargetPlatform.android
@@ -673,7 +619,9 @@ class _LivePlayerPageState extends State<LivePlayerPage>
       _controller = controller;
       controller.addListener(_onPlayerValue);
       diag?.stageStart(PlayStage.init);
-      await controller.initialize();
+      await controller.initialize().timeout(
+        Duration(seconds: widget.bean.timeout.clamp(5, 30)),
+      );
       if (seq != _openSeq || !mounted) {
         cancelStale();
         return;
@@ -701,7 +649,13 @@ class _LivePlayerPageState extends State<LivePlayerPage>
         cancelStale();
         return;
       }
-      AppLog.e('live', '打开直播失败 ${_channel.name} url=${redactUrl(cleanUrl)}', e);
+      unawaited(session.close());
+      _streamSession = null;
+      AppLog.e(
+        'live',
+        '打开直播失败 ${_channel.name} scheme=${Uri.tryParse(cleanUrl)?.scheme}',
+        e,
+      );
       final failure = e is TimeoutException
           ? DiagnoseFailure.initTimeout
           : PlayDiagnosisRecorder.classifyFailure(
@@ -1406,6 +1360,7 @@ class _LivePlayerPageState extends State<LivePlayerPage>
 
   @override
   void dispose() {
+    unawaited(_streamSession?.close());
     _diagLiveClosePlayback();
     if (_channel.urls.any((url) => url.startsWith('tvbus://'))) {
       unawaited(TvBusService.instance.stop());

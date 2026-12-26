@@ -163,6 +163,11 @@ class JarSpiderService {
 
   Future<void> purgeJarCaches(Set<String> keepKeys) async {}
 
+  Future<void> refreshCachedJars(
+    SiteConfig config, {
+    bool force = true,
+  }) async {}
+
   Future<bool> warmUpSite(
     SourceBean site, {
     required bool runtimeReady,

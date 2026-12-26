@@ -1,5 +1,12 @@
 import 'proxy_config.dart';
 
+class ProxyBridge {
+  static Future<ProxyBridge> start(ProxyConfig config) async =>
+      throw UnsupportedError('Web 版不支持频道代理');
+  int get port => 0;
+  Future<void> stop() async {}
+}
+
 /// Web 版占位：浏览器环境已经由系统/浏览器扩展代理，内置代理不生效。
 class ProxyRuntime {
   ProxyRuntime._();

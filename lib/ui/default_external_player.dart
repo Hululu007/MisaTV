@@ -5,6 +5,7 @@ import '../../models/user_data.dart';
 import '../../models/vod.dart';
 import '../../state/app_state.dart';
 import '../services/mpv_extension.dart';
+import '../services/play_page_unwrap.dart';
 import '../services/player/external_players.dart';
 
 /// 把播放地址交给「默认播放器」的统一入口。
@@ -34,6 +35,11 @@ class DefaultExternalPlayer {
     required List<Episode> episodes,
     required PlayResult play,
     required int startMs,
+    bool ephemeral = false,
+    bool legacyDirectUrl = false,
+    void Function()? onLaunched,
+    Future<void> Function(String, List<String>) startProcess =
+        startExternalPlayerProcess,
     void Function(String message)? onMessage,
     bool Function()? isAlive,
   }) async {
@@ -64,19 +70,22 @@ class DefaultExternalPlayer {
       }
     }
     // 未解析的播放页需要内置页面的嗅探/交互，不能直接当作视频交给 MPV。
-    if (!play.playable || play.parse != 0 || !(isAlive?.call() ?? true)) {
+    if (!play.playable ||
+        play.parse != 0 ||
+        looksLikeImageMediaUrl(play.url) ||
+        !(isAlive?.call() ?? true)) {
       return false;
     }
 
+    final viewer = app.activeViewerId;
+    final private = ephemeral || app.playerSettings.incognito;
     final resource = '${detail.sourceKey}|${detail.id}';
     final rawName = index >= 0 && index < episodes.length
         ? episodes[index].name.trim()
         : '';
     final episodeKey = rawName.isEmpty ? '第${index + 1}集' : rawName;
     // 全局无痕模式与内置播放器的临时会话一致：不套用跳过片头片尾。
-    final skip = app.playerSettings.incognito
-        ? null
-        : app.skipFor(resource, episodeKey);
+    final skip = private ? null : app.skipFor(resource, episodeKey);
     final effectiveStart = startMs > 0 ? startMs : (skip?.intro ?? 0) * 1000;
     final seconds = effectiveStart ~/ 1000;
     final source = app.preparePlay(play, forceRelay: true);
@@ -101,15 +110,17 @@ class DefaultExternalPlayer {
     }
 
     final isMpv = normalized == kDefaultPlayerYaozhiMpv;
-    final customPath = app.playerSettings.defaultCustomPlayerPathValue;
+    final customPath = defaultCustomPlayerPath(normalized);
+    final seekArgs = externalSeekArgs(externalPlayerKind(customPath), seconds);
     var playerName = isMpv
         ? 'Yaozhi MPV'
         : externalPlayerDisplayName(customPath);
 
-    // 多集时把整份选集列表交给外部播放器（M3U 每项回指本机中继）。
+    // 对支持指定起播位置的播放器，续播时只交当前集，避免定位参数影响后续集。
     final service = app.externalPlaylist;
     final playlist =
         service == null ||
+            (startMs > 0 && (isMpv || seekArgs.isNotEmpty)) ||
             episodes.length < 2 ||
             serverMedia ||
             source.headers.isNotEmpty
@@ -137,6 +148,7 @@ class DefaultExternalPlayer {
           onMessage?.call('Yaozhi MPV 未安装，已改用内置播放器');
           return false;
         }
+        if (!(isAlive?.call() ?? true)) return false;
         await MpvExtension.instance.open(
           playlist ?? source.url,
           playlist: playlist != null,
@@ -163,36 +175,23 @@ class DefaultExternalPlayer {
             break;
           }
         }
-        final ok = launchExternalPlayer(
-          customPath,
+        await startProcess(customPath, [
+          if (playlist == null) ...seekArgs,
           playlist ?? source.url,
-          extraArgs: playlist == null
-              ? externalSeekArgs(externalPlayerKind(customPath), seconds)
-              : const [],
-          // 进程起不来时（权限 / 杀软拦截 / 路径含特殊字符）以前完全静默，
-          // 现在至少能在界面上看到原因，日志里有完整堆栈。
-          onLaunchError: (e) => onMessage?.call('$playerName 启动失败：$e'),
-        );
-        if (!ok) {
-          AppLog.w(
-            'external',
-            'launchExternalPlayer 返回 false（$playerName），回退内置播放器',
-          );
-          onMessage?.call('启动 $playerName 失败，已改用内置播放器');
-          return false;
-        }
-        AppLog.i('external', '$playerName 启动指令已发出');
+        ]);
+        AppLog.i('external', '$playerName 已拉起');
       }
     } catch (e) {
       AppLog.e('external', '启动 $playerName 抛异常', e);
-      onMessage?.call('启动 $playerName 失败：$e');
+      onMessage?.call('启动 $playerName 失败，已改用内置播放器');
       return false;
     }
 
     // 播放器已经拉起，历史记录失败不能再回退内置（否则会同时出现两个播放器）。
+    onLaunched?.call();
     app.sourceService.jar.holdPlaybackForExternal();
     AppLog.i('external', '外部播放器流程完成 player=$playerName，不再进入内置播放器');
-    if (app.playerSettings.incognito) {
+    if (private || app.playerSettings.incognito) {
       // 全局无痕模式：外部播放器同样不写观看历史。
       onMessage?.call('已在 $playerName 中打开（无痕模式，未记录历史）');
       return true;
@@ -205,11 +204,14 @@ class DefaultExternalPlayer {
         episodeName: episodeKey,
         episodeIndex: historyEpisodeIndex ?? index,
         url: play.url,
-        rawUrl: index >= 0 && index < episodes.length
+        rawUrl: legacyDirectUrl
+            ? ''
+            : index >= 0 && index < episodes.length
             ? episodes[index].url
             : play.url,
         headers: play.headers,
         positionMs: effectiveStart,
+        viewerId: viewer,
       );
     } catch (_) {
       // 历史写入失败不影响本次外部播放

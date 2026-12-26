@@ -62,7 +62,12 @@ class LiveService {
     if (url.startsWith('file://')) {
       try {
         final bytes = await File(filePathOf(url)).readAsBytes();
-        return LiveParser.parseToGroups(_decodeLocal(bytes));
+        final groups = LiveParser.applyDefaults(
+          LiveParser.parseToGroups(_decodeLocal(bytes)),
+          ua: bean.ua,
+          header: bean.header,
+        );
+        return LiveParser.applyHostHeaders(groups, headerRules);
       } catch (e) {
         throw SourceException('本地直播源读取失败：$e');
       }

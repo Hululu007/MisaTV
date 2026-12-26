@@ -233,7 +233,12 @@ class MainActivity : FlutterActivity() {
         return dst.absolutePath
     }
 
-    private fun installApk(path: String, afterPermission: Boolean): String {
+    private fun installApk(
+        path: String,
+        afterPermission: Boolean,
+        compatibility: Boolean,
+        result: MethodChannel.Result,
+    ) {
         val source = File(path)
         if (!source.exists() || !source.isFile) {
             throw IllegalArgumentException("更新包不存在：$path")
@@ -245,7 +250,7 @@ class MainActivity : FlutterActivity() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
             !packageManager.canRequestPackageInstalls()
         ) {
-            if (afterPermission) return "permission_required"
+            if (afterPermission) return result.success("permission_required")
             val settings = Intent(
                 Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
                 Uri.parse("package:$packageName"),
@@ -259,7 +264,22 @@ class MainActivity : FlutterActivity() {
                     throw IllegalStateException("请在电视系统设置中允许 MisaTV 安装未知应用，再返回重试")
                 }
             }
-            return "permission_required"
+            return result.success("permission_required")
+        }
+
+        if (compatibility && packageName.endsWith(".tv")) {
+            // 有些电视的原厂文件安装器不能读取 content://，使用系统安装会话替代。
+            val app = applicationContext
+            importExecutor.execute {
+                try {
+                    TvUpdateInstaller.commit(app, source)
+                    result.success("opened")
+                } catch (e: Exception) {
+                    Log.w("MisaTV", "TV update session failed", e)
+                    result.error("INSTALL_FAILED", "兼容安装失败，请检查剩余空间、系统安装权限和安装包版本", null)
+                }
+            }
+            return
         }
 
         // 直接共享下载目录 / 应用目录里的原 APK，避免在主线程复制大文件。
@@ -281,14 +301,14 @@ class MainActivity : FlutterActivity() {
                 candidate.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                 try {
                     startActivity(candidate)
-                    return "opened"
+                    return result.success("opened")
                 } catch (_: android.content.ActivityNotFoundException) {
                     continue
                 } catch (_: SecurityException) {
                     continue
                 }
             }
-            throw IllegalStateException("电视未提供可用的安装器或禁止应用安装，请检查系统设置或使用 U 盘更新")
+            throw IllegalStateException("电视无法启动安装器，请选择「兼容安装」或检查系统安装权限")
         }
         val intent = Intent(Intent.ACTION_VIEW).apply {
             setDataAndType(uri, "application/vnd.android.package-archive")
@@ -300,7 +320,7 @@ class MainActivity : FlutterActivity() {
         } catch (t: Throwable) {
             throw IllegalStateException("找不到可用的安卓安装器", t)
         }
-        return "opened"
+        result.success("opened")
     }
 
     /// 通过 SAF 选择并递归复制目录。只使用系统授予的 Uri 读取权限，不依赖
@@ -709,7 +729,12 @@ class MainActivity : FlutterActivity() {
                 }
                 val path = call.argument<String>("path") ?: ""
                 try {
-                    result.success(installApk(path, call.argument<Boolean>("afterPermission") == true))
+                    installApk(
+                        path,
+                        call.argument<Boolean>("afterPermission") == true,
+                        call.argument<Boolean>("compatibility") == true,
+                        result,
+                    )
                 } catch (t: Throwable) {
                     result.error("INSTALL_FAILED", t.message ?: t.toString(), null)
                 }

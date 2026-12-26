@@ -30,6 +30,7 @@ class _UpdateDialogState extends State<UpdateDialog>
     with WidgetsBindingObserver {
   final _installFocus = FocusNode(debugLabel: 'tv-install-update');
   bool _waitingForPermission = false;
+  bool _compatibility = false;
 
   @override
   void initState() {
@@ -50,7 +51,7 @@ class _UpdateDialogState extends State<UpdateDialog>
         _waitingForPermission &&
         ModalRoute.of(context)?.isCurrent == true) {
       _waitingForPermission = false;
-      _openDownloaded(afterPermission: true);
+      _openDownloaded(afterPermission: true, compatibility: _compatibility);
     }
   }
 
@@ -139,17 +140,23 @@ class _UpdateDialogState extends State<UpdateDialog>
     }
   }
 
-  Future<void> _openDownloaded({bool afterPermission = false}) async {
+  Future<void> _openDownloaded({
+    bool afterPermission = false,
+    bool compatibility = false,
+  }) async {
     final path = _savedPath;
     if (path == null || _opening) return;
     setState(() {
       _opening = true;
+      _waitingForPermission = false;
+      _compatibility = compatibility;
       _error = null;
     });
     try {
       await UpdateDownloader.openDownloaded(
         path,
         afterPermission: afterPermission,
+        compatibility: compatibility,
       );
     } catch (e) {
       _waitingForPermission =
@@ -276,7 +283,7 @@ class _UpdateDialogState extends State<UpdateDialog>
                     Expanded(
                       child: SelectableText(
                         kMisaTv
-                            ? '下载完成，请选择「安装更新」，并在系统安装器中确认。'
+                            ? '下载完成，请选择「安装更新」。没有弹出确认或提示解析失败时，请选「兼容安装」。'
                             : '已下载到 $savedPath',
                         style: theme.textTheme.bodySmall?.copyWith(height: 1.5),
                       ),
@@ -304,6 +311,13 @@ class _UpdateDialogState extends State<UpdateDialog>
             onPressed: () => _open(kUpdateNetdiskUrl),
             icon: const Icon(Icons.cloud_outlined, size: 18),
             label: const Text('网盘下载'),
+          ),
+        if (kMisaTv && isAndroid && savedPath != null)
+          TextButton(
+            onPressed: _opening
+                ? null
+                : () => _openDownloaded(compatibility: true),
+            child: const Text('兼容安装'),
           ),
         if (savedPath != null)
           FilledButton.icon(

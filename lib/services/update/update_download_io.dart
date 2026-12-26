@@ -36,13 +36,89 @@ class UpdateDownloader {
   }) async {
     final raw = release.downloadUrl.trim();
     if (raw.isEmpty) throw StateError('该版本没有可直下的安装包');
-    final url = ghProxyUrl(raw);
     final dir = await _downloadDir();
     final name = _safeName(release.assetName, release.version);
     final target = File(p.join(dir.path, name));
-    final part = File('${target.path}.part');
-    final existing = await part.exists() ? await part.length() : 0;
+    return downloadTo(
+      release,
+      target,
+      ghProxyCandidates(raw),
+      onProgress: onProgress,
+      isCancelled: isCancelled,
+    );
+  }
 
+  @visibleForTesting
+  static Future<String> downloadTo(
+    AppRelease release,
+    File target,
+    List<String> urls, {
+    required void Function(int received, int total) onProgress,
+    bool Function()? isCancelled,
+  }) async {
+    final part = File('${target.path}.part');
+    // 电视切到系统授权页时进程可能被回收，重新进入后可复用已校验的同版 APK。
+    if (kMisaTv &&
+        release.assetDigest.toLowerCase().startsWith('sha256:') &&
+        await target.exists() &&
+        await _validFile(target, release)) {
+      final size = await target.length();
+      onProgress(size, size);
+      return target.path;
+    }
+
+    for (final url in urls) {
+      if (isCancelled?.call() ?? false) throw const UpdateDownloadCancelled();
+      try {
+        var existing = await part.exists() ? await part.length() : 0;
+        if (release.assetSize > 0 && existing >= release.assetSize) {
+          await part.delete();
+          existing = 0;
+        }
+        // 部分镜像拒绝 Range 或返回错误的分段。清掉坏断点，同线路从头重试一次。
+        if (!await _transfer(url, part, existing, onProgress, isCancelled)) {
+          await part.delete();
+          await _transfer(url, part, 0, onProgress, isCancelled);
+        }
+        if (!await _validFile(part, release)) {
+          await part.delete();
+          throw StateError('安装包大小或 SHA-256 校验失败，请重试');
+        }
+        if (isCancelled?.call() ?? false) throw const UpdateDownloadCancelled();
+        if (await target.exists()) await target.delete();
+        await part.rename(target.path);
+        AppLog.i('update', '更新包已下载：${target.path}');
+        return target.path;
+      } on UpdateDownloadCancelled {
+        rethrow;
+      } on FileSystemException {
+        rethrow;
+      } catch (e) {
+        if (url == urls.last) rethrow;
+        AppLog.w('update', '加速线路下载失败，切换直连（${e.runtimeType}）');
+      }
+    }
+    throw StateError('该版本没有可直下的安装包');
+  }
+
+  static Future<bool> _validFile(File file, AppRelease release) async {
+    final size = await file.length();
+    if (size == 0 || (release.assetSize > 0 && size != release.assetSize)) {
+      return false;
+    }
+    final digest = release.assetDigest.trim().toLowerCase();
+    if (!digest.startsWith('sha256:')) return true;
+    final actual = await sha256.bind(file.openRead()).first;
+    return actual.toString() == digest.substring(7).trim();
+  }
+
+  static Future<bool> _transfer(
+    String url,
+    File part,
+    int existing,
+    void Function(int received, int total) onProgress,
+    bool Function()? isCancelled,
+  ) async {
     final client = HttpClient()
       ..autoUncompress = false
       ..connectionTimeout = const Duration(seconds: 20);
@@ -57,8 +133,15 @@ class UpdateDownloader {
       final response = await request.close().timeout(
         const Duration(seconds: 30),
       );
-      if (response.statusCode != 200 && response.statusCode != 206) {
-        await response.drain<void>();
+      if (existing > 0 && response.statusCode == 416) return false;
+      if (response.statusCode == 206) {
+        final range =
+            response.headers.value(HttpHeaders.contentRangeHeader) ?? '';
+        if (!range.startsWith('bytes $existing-')) {
+          if (existing > 0) return false;
+          throw const HttpException('更新包分段起点错误');
+        }
+      } else if (response.statusCode != 200) {
         throw HttpException('下载失败 HTTP ${response.statusCode}');
       }
       final append = response.statusCode == 206 && existing > 0;
@@ -69,37 +152,22 @@ class UpdateDownloader {
         mode: append ? FileMode.append : FileMode.write,
       );
       var received = append ? existing : 0;
-      onProgress(received, total);
-      await for (final chunk in response) {
-        if (isCancelled?.call() ?? false) {
-          await sink.flush();
-          await sink.close();
-          throw const UpdateDownloadCancelled();
-        }
-        sink.add(chunk);
-        received += chunk.length;
+      try {
         onProgress(received, total);
+        await sink.addStream(
+          response.timeout(const Duration(seconds: 30)).map((chunk) {
+            if (isCancelled?.call() ?? false) {
+              throw const UpdateDownloadCancelled();
+            }
+            received += chunk.length;
+            onProgress(received, total);
+            return chunk;
+          }),
+        );
+      } finally {
+        await sink.close();
       }
-      await sink.flush();
-      await sink.close();
-
-      if (release.assetSize > 0 && await part.length() != release.assetSize) {
-        await part.delete();
-        throw StateError('安装包大小校验失败，请重试');
-      }
-      final digest = release.assetDigest.trim().toLowerCase();
-      if (digest.startsWith('sha256:')) {
-        final expected = digest.substring(7).trim();
-        final actual = await sha256.bind(part.openRead()).first;
-        if (actual.toString().toLowerCase() != expected) {
-          await part.delete();
-          throw StateError('安装包 SHA-256 校验失败，请重试');
-        }
-      }
-      if (await target.exists()) await target.delete();
-      await part.rename(target.path);
-      AppLog.i('update', '更新包已下载：${target.path}');
-      return target.path;
+      return true;
     } finally {
       client.close(force: true);
     }
@@ -112,6 +180,7 @@ class UpdateDownloader {
   static Future<void> openDownloaded(
     String path, {
     bool afterPermission = false,
+    bool compatibility = false,
   }) async {
     if (defaultTargetPlatform != TargetPlatform.android) {
       await revealDownload(path);
@@ -124,6 +193,7 @@ class UpdateDownloader {
       final status = await _installChannel.invokeMethod<String>('installApk', {
         'path': path,
         if (afterPermission) 'afterPermission': true,
+        if (compatibility) 'compatibility': true,
       });
       if (status == 'permission_required') {
         throw const UpdateInstallPermissionRequired();

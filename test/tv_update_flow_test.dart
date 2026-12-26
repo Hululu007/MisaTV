@@ -99,6 +99,19 @@ void main() {
       expect(calls.last.arguments['afterPermission'], isTrue);
       expect(find.textContaining('请允许 MisaTV'), findsOneWidget);
       expect(primaryFocus?.debugLabel, 'tv-install-update');
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowLeft);
+      await tester.pumpAndSettle();
+      await tester.sendKeyEvent(LogicalKeyboardKey.select);
+      await tester.pumpAndSettle();
+      expect(calls, hasLength(3));
+      expect(calls.last.arguments['compatibility'], isTrue);
+      expect(calls.last.arguments['path'], calls.first.arguments['path']);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await tester.pumpAndSettle();
+      expect(calls, hasLength(4));
+      expect(calls.last.arguments['compatibility'], isTrue);
+      expect(calls.last.arguments['afterPermission'], isTrue);
     },
     skip: !kMisaTv,
     variant: TargetPlatformVariant.only(TargetPlatform.android),

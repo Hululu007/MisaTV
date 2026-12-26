@@ -2,9 +2,38 @@ import 'package:material_ui/material_ui.dart';
 
 import '../models/site_config.dart';
 import '../models/vod.dart';
+import '../services/jar_spider/hyms_native.dart';
 import '../services/parse/hhplayer_native.dart';
 import '../state/app_state.dart';
+import 'widgets/hyms_captcha_dialog.dart';
 import 'widgets/web_sniffer.dart';
+
+/// 用剧集原始地址取链。历史快开和内置播放器共用验证码及云播页面处理。
+Future<PlayResult> resolveSubscriptionEpisode(
+  BuildContext context,
+  AppState app,
+  SourceBean site,
+  String flag,
+  String rawUrl,
+) async {
+  Future<Map<String, String>?> captcha(String url) =>
+      context.mounted ? showHymsCaptchaDialog(context, url) : Future.value();
+  HymsNative.captchaHandler = captcha;
+  try {
+    final play = await app.sourceService.resolvePlay(
+      site: site,
+      config: app.config ?? const SiteConfig(),
+      flag: flag,
+      rawUrl: rawUrl,
+      jarReady: app.jarReady,
+    );
+    return await app.unwrapPlayPage(play);
+  } finally {
+    if (identical(HymsNative.captchaHandler, captcha)) {
+      HymsNative.captchaHandler = null;
+    }
+  }
+}
 
 /// 对 `parse != 0` 的播放结果执行解析接口 / 网页嗅探。
 ///

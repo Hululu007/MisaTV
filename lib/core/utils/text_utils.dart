@@ -31,6 +31,8 @@ String normalizeGroupName(String? name) {
 bool isLiveUrl(String url) {
   return url.isNotEmpty &&
       (url.startsWith('http') ||
+          url.startsWith('webview://http://') ||
+          url.startsWith('webview://https://') ||
           url.startsWith('rtp') ||
           url.startsWith('rtsp') ||
           url.startsWith('rtmp') ||

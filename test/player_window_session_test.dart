@@ -30,6 +30,7 @@ void main() {
         flag: '线路一',
         episodeIndex: 1,
         episodes: detail.episodeList('线路一'),
+        initialFromEpisode: true,
         initialPlay: PlayResult(
           sidecars: [
             SubtitleSidecar('简体.srt', Uri.parse('https://example.org/01.srt')),
@@ -66,9 +67,12 @@ void main() {
     expect(vod.startPositionMs, 1234);
     expect(vod.ephemeral, isTrue);
     expect(vod.loadFullDetail, isTrue);
+    expect(vod.initialFromEpisode, isTrue);
     expect(vod.historyEpisodeIndex, 7);
     final legacyJson = vod.toJson()..remove('historyEpisodeIndex');
     expect(VodWindowSession.fromJson(legacyJson).historyEpisodeIndex, isNull);
+    legacyJson.remove('initialFromEpisode');
+    expect(VodWindowSession.fromJson(legacyJson).initialFromEpisode, isFalse);
   });
 
   test('直播独立窗口载荷往返保留频道、分组与 EPG', () {

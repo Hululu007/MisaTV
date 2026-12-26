@@ -2,6 +2,8 @@
 class LocalRelay {
   LocalRelay._();
   static final LocalRelay instance = LocalRelay._();
+  static Future<LocalRelay> forLive(Object client) async =>
+      throw UnsupportedError('Web 版不支持本机直播代理');
 
   bool get running => false;
   bool isRelayUrl(String url) => false;

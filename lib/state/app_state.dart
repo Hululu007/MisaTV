@@ -2516,6 +2516,7 @@ class AppState extends ChangeNotifier {
   Future<ImportOutcome> refreshProfile(
     String id, {
     bool activate = true,
+    bool automatic = false,
     String? overrideUrl,
     bool clearLocalEdits = false,
   }) async {
@@ -2540,6 +2541,7 @@ class AppState extends ChangeNotifier {
           replaceProfileId: id,
           activate: activate,
           requireContent: true,
+          automatic: automatic,
           clearLocalEdits: clearLocalEdits,
         );
         AppLog.i(
@@ -2566,6 +2568,7 @@ class AppState extends ChangeNotifier {
           replaceProfileId: id,
           activate: activate,
           requireContent: true,
+          automatic: automatic,
           clearLocalEdits: clearLocalEdits,
         );
       }
@@ -2580,6 +2583,7 @@ class AppState extends ChangeNotifier {
         replaceProfileId: id,
         activate: activate,
         requireContent: true,
+        automatic: automatic,
         clearLocalEdits: clearLocalEdits,
       );
       AppLog.i(
@@ -2651,20 +2655,41 @@ class AppState extends ChangeNotifier {
     }
   }
 
+  Future<void> _refreshCachedJars(
+    SiteConfig value, {
+    required bool automatic,
+  }) async {
+    try {
+      // 慢源继续在后台更新，不能让单个 JAR 挂住订阅刷新。
+      await sourceService.jar
+          .refreshCachedJars(value, force: !automatic)
+          .timeout(const Duration(seconds: 3), onTimeout: () {});
+      sourceService.clearDetailCache();
+    } catch (_) {
+      AppLog.w('jar', '订阅更新成功，JAR 暂时使用已有缓存');
+    }
+  }
+
   Future<void> _autoRefreshIfDue() async {
+    final live = liveConfig;
+    if (live != null && activeLiveProfileId != activeProfileId) {
+      unawaited(_refreshCachedJars(live, automatic: true));
+    }
     final profile = activeProfile;
     if (profile == null) return;
     if (!RegExp(
       r'^https?://',
       caseSensitive: false,
     ).hasMatch(profile.url.trim())) {
+      if (config != null) await _refreshCachedJars(config!, automatic: true);
       return;
     }
     try {
-      await refreshProfile(profile.id);
+      await refreshProfile(profile.id, automatic: true);
     } catch (e) {
       // 静默失败：继续使用本地已有配置。
       AppLog.w('import', '后台刷新订阅失败（继续使用本地配置）', e);
+      if (config != null) await _refreshCachedJars(config!, automatic: true);
     }
   }
 
@@ -2736,6 +2761,7 @@ class AppState extends ChangeNotifier {
     String? replaceProfileId,
     bool activate = true,
     bool requireContent = false,
+    bool automatic = false,
     bool nameIsCustom = false,
     bool clearLocalEdits = false,
   }) async {
@@ -2919,6 +2945,9 @@ class AppState extends ChangeNotifier {
       searchService.clearCache();
     }
     if (activate && !liveOnly && config != null) await _purgeUnusedJars();
+    if (requireContent || (existing != null && url.isNotEmpty)) {
+      await _refreshCachedJars(effective, automatic: automatic);
+    }
     notifyListeners();
     AppLog.i(
       'import',

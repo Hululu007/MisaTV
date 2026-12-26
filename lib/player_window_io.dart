@@ -292,13 +292,14 @@ class _StandalonePlayerAppState extends State<_StandalonePlayerApp>
     final vod = payload.vod;
     if (vod != null) {
       return PlayerPage(
+        preResolvedPlay: vod.initialFromEpisode ? vod.initialPlay : null,
         session: PlayerSession(
           detail: vod.detail,
           site: vod.site,
           flag: vod.flag,
           episodeIndex: vod.episodeIndex,
           episodes: vod.episodes,
-          initialPlay: vod.initialPlay,
+          initialPlay: vod.initialFromEpisode ? null : vod.initialPlay,
           startPositionMs: vod.startPositionMs,
           ephemeral: vod.ephemeral,
           historyEpisodeIndex: vod.historyEpisodeIndex,

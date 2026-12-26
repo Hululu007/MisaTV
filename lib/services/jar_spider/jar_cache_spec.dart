@@ -63,3 +63,60 @@ class JarCacheSpec {
     }
   }
 }
+
+/// 同一订阅键可能指向不同版本。新包换路径，避免覆盖 JVM 正在读的文件，
+/// 也让 Android 按 dexPath 缓存的 ClassLoader 识别出新版本。
+/// 旧版只写时间戳，或完全没有标记时，仍使用原来的 `<key>.jar`。
+class JarCacheEntry {
+  const JarCacheEntry(
+    this.directory,
+    this.key, {
+    this.revision = '',
+    this.etag = '',
+  });
+
+  final Directory directory;
+  final String key;
+  final String revision;
+  final String etag;
+
+  String get versionKey => revision.isEmpty ? key : '$key.$revision';
+  File get file => File(p.join(directory.path, '$versionKey.jar'));
+  File get stamp => File(p.join(directory.path, '$key.jar.checked'));
+
+  factory JarCacheEntry.read(Directory directory, String key) {
+    final legacy = JarCacheEntry(directory, key);
+    try {
+      if (!legacy.stamp.existsSync()) return legacy;
+      final data = jsonDecode(legacy.stamp.readAsStringSync()) as Map;
+      final revision = data['revision'] as String;
+      if (revision.isNotEmpty && !JarCacheSpec._digest.hasMatch(revision)) {
+        return legacy;
+      }
+      return JarCacheEntry(
+        directory,
+        key,
+        revision: revision,
+        etag: data['etag'] as String,
+      );
+    } catch (_) {
+      return legacy;
+    }
+  }
+
+  /// 只在新文件完整落盘后提交指针。中途退出或磁盘已满仍能使用上一个版本。
+  void publish() {
+    final tmp = File(
+      '${stamp.path}.$pid.${DateTime.now().microsecondsSinceEpoch}.tmp',
+    );
+    try {
+      tmp.writeAsStringSync(
+        jsonEncode({'revision': revision, 'etag': etag}),
+        flush: true,
+      );
+      tmp.renameSync(stamp.path);
+    } finally {
+      if (tmp.existsSync()) tmp.deleteSync();
+    }
+  }
+}

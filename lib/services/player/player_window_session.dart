@@ -17,6 +17,7 @@ class VodWindowSession {
     required this.episodeIndex,
     required this.episodes,
     this.initialPlay,
+    this.initialFromEpisode = false,
     this.startPositionMs = 0,
     this.ephemeral = false,
     this.loadFullDetail = false,
@@ -32,6 +33,9 @@ class VodWindowSession {
   final int episodeIndex;
   final List<Episode> episodes;
   final PlayResult? initialPlay;
+
+  /// 主窗口预取了原始剧集地址，历史中仍需保留该地址以便下次重新取链。
+  final bool initialFromEpisode;
   final int startPositionMs;
   final bool ephemeral;
 
@@ -52,6 +56,7 @@ class VodWindowSession {
     'site': site.toJson(),
     'flag': flag,
     'episodeIndex': episodeIndex,
+    if (initialFromEpisode) 'initialFromEpisode': true,
     'episodes': episodes.map((e) => e.toJson()).toList(),
     'initialPlay': initialPlay == null
         ? null
@@ -87,6 +92,7 @@ class VodWindowSession {
     ),
     flag: (json['flag'] ?? '').toString(),
     episodeIndex: (json['episodeIndex'] as num?)?.toInt() ?? 0,
+    initialFromEpisode: json['initialFromEpisode'] == true,
     episodes: [
       for (final item
           in (json['episodes'] is List ? json['episodes'] as List : const []))

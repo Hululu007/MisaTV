@@ -38,6 +38,20 @@ class LocalRelay {
   LocalRelay._();
   static final LocalRelay instance = LocalRelay._();
 
+  // 一条直播线路独占客户端和随机本地端口，既不修改全局代理，也不共享
+  // 网盘凭据或点播缓存。只接收本次播放登记过的目标，切台时整体关闭。
+  bool _liveOnly = false;
+  static Future<LocalRelay> forLive(HttpClient client) async {
+    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    final relay = LocalRelay._()
+      .._liveOnly = true
+      .._server = server
+      .._port = server.port
+      .._client = client;
+    server.listen(relay._handle, onError: (Object _) {});
+    return relay;
+  }
+
   static const _playTotalSizesMax = 256;
   final Map<String, int> _playTotalSizes = {};
   static const int preferredPort = 9978;
@@ -244,8 +258,10 @@ class LocalRelay {
     required StreamCacheWriter? writer,
     required StreamBlockWriter? blocks,
     required Future<HttpClientResponse?> Function(int) resume,
+    int? joinedLength,
   }) async {
-    final expected = upstream.contentLength;
+    final expected = joinedLength ?? upstream.contentLength;
+    var pieceEnd = upstream.contentLength;
     var written = 0;
     var cancelled = false;
     var retried = false;
@@ -269,8 +285,9 @@ class LocalRelay {
     Future<void> finish({bool error = false}) async {
       if (cancelled || body.isClosed) return;
       input = null;
-      if (expected > 0 && written < expected && !retried) {
-        retried = true;
+      final nextPiece = joinedLength != null && !error && written == pieceEnd;
+      if (written < expected && (nextPiece || !retried)) {
+        if (!nextPiece) retried = true;
         try {
           final next = await resume(written);
           if (next != null) {
@@ -278,7 +295,10 @@ class LocalRelay {
               await next.listen(null).cancel();
               return;
             }
-            AppLog.i('relay', '/play 补取剩余区间 offset=$written total=$expected');
+            if (!nextPiece) {
+              AppLog.i('relay', '/play 补取剩余区间 offset=$written total=$expected');
+            }
+            pieceEnd = written + next.contentLength;
             attach(next);
             return;
           }
@@ -346,9 +366,11 @@ class LocalRelay {
     required Map<String, String> headers,
     required String provider,
     required bool guardPrivate,
+    int? joinedLength,
   }) async {
     final length = original.contentLength;
-    if (length <= written ||
+    final requestedLength = joinedLength ?? length;
+    if (requestedLength <= written ||
         _responseHeader(
           original,
           HttpHeaders.contentEncodingHeader,
@@ -374,7 +396,9 @@ class LocalRelay {
       return null;
     }
     final first = start + written;
-    final last = start + length - 1;
+    final last = joinedLength == null
+        ? start + length - 1
+        : min(start + requestedLength - 1, first + _biliReadBytes - 1);
     final tag = _responseHeader(original, HttpHeaders.etagHeader);
     final modified = _responseHeader(original, HttpHeaders.lastModifiedHeader);
     final validator = tag.startsWith('"') ? tag : modified;
@@ -400,7 +424,7 @@ class LocalRelay {
         range[1] != '$first' ||
         range[2] != '$last' ||
         range[3] != '$total' ||
-        response.contentLength != length - written ||
+        response.contentLength != last - first + 1 ||
         _responseHeader(
           response,
           HttpHeaders.contentEncodingHeader,
@@ -565,7 +589,7 @@ class LocalRelay {
     final cache = _streamCache;
     _streamCache = null;
     await cache?.trim();
-    PlaybackStart.clear();
+    if (!_liveOnly) PlaybackStart.clear();
     _imgCacheDir = null;
     _imgCacheBytes = null;
     _imgCacheInflight.clear();
@@ -617,7 +641,7 @@ class LocalRelay {
     if (!running) return url;
     if (isRelayUrl(url)) return url;
     final query = <String, String>{};
-    if (Uri.encodeComponent(url).length > _playUrlInlineMax) {
+    if (_liveOnly || Uri.encodeComponent(url).length > _playUrlInlineMax) {
       query['p'] = _rememberPlayTarget(url);
     } else {
       query['url'] = url;
@@ -628,7 +652,7 @@ class LocalRelay {
     final headerToken = _rememberPlayHeaders(headers);
     if (headerToken.isNotEmpty) query['hk'] = headerToken;
     // ★ 游客（免登录）直链不能带账号 Cookie：只打 `ng` 标记，绝不写 `ck`。
-    if (guest) {
+    if (guest || _liveOnly) {
       query['ng'] = '1';
     } else if (provider.isNotEmpty) {
       query['ck'] = provider;
@@ -641,7 +665,7 @@ class LocalRelay {
   String _rememberPlayTarget(String url) {
     final existing = _playTargetTokens[url];
     if (existing != null && _playTargets.containsKey(existing)) return existing;
-    final token = 'p${_playTargetSeq++}';
+    final token = _liveOnly ? _newAccessToken() : 'p${_playTargetSeq++}';
     _playTargetTokens[url] = token;
     _playTargets[token] = url;
     if (_playTargetTokens.length > _playTargetMax) {
@@ -681,6 +705,18 @@ class LocalRelay {
   Future<void> _handle(HttpRequest request) async {
     final res = request.response;
     final path = request.uri.path;
+    if (_liveOnly) {
+      final params = request.uri.queryParameters;
+      if (path != '/play' ||
+          (request.method != 'GET' && request.method != 'HEAD') ||
+          !_playTargets.containsKey(params['p']) ||
+          params['ng'] != '1' ||
+          params.keys.any(
+            (key) => !const {'p', 'ng', 'hk', 'hls', 'nocache'}.contains(key),
+          )) {
+        return _text(res, 403, '无效的直播请求');
+      }
+    }
     // 浏览器跨站访问只对媒体路由开口子：`/file` 与 `/pkg` 能读应用数据目录
     // （网盘 Cookie 落盘文件在其中），`/proxy` 能借中继的凭据代取任意地址，
     // 这两类不能靠 `Access-Control-Allow-Origin: *` 暴露给任意网页。
@@ -739,7 +775,10 @@ class LocalRelay {
         AppLog.i('relay', '${request.method} $path');
       }
       if (path == '/play') {
-        return await _handlePlay(request, guardPrivate: browserRequest);
+        return await _handlePlay(
+          request,
+          guardPrivate: browserRequest || _liveOnly,
+        );
       }
       if (path == '/file' || path.startsWith('/file/')) {
         return await _handleFile(request);
@@ -819,6 +858,11 @@ class LocalRelay {
     if (target.isEmpty) {
       final token = (query['p'] ?? '').trim();
       if (token.isNotEmpty) target = _playTargets[token] ?? '';
+      if (_liveOnly && target.isNotEmpty) {
+        // 直播清单会反复刷新，不能被后面不断新增的分片挤出地址表。
+        _playTargetTokens.remove(target);
+        _playTargetTokens[target] = token;
+      }
     }
     if (target.isEmpty) return _text(res, 400, '缺少 url');
     if (!RegExp(r'^https?://', caseSensitive: false).hasMatch(target)) {
@@ -928,7 +972,20 @@ class LocalRelay {
             jsonEncode([owner, target, guest, provider, headers]),
           )
         : '';
-    if (mayCache && await _serveCachedVideo(cache, cacheKey, range, res)) {
+    final biliMp4 =
+        biliLink &&
+        request.method == 'GET' &&
+        query['hls'] != '1' &&
+        request.headers.value(HttpHeaders.ifRangeHeader) == null &&
+        Uri.parse(target).path.toLowerCase().endsWith('.mp4');
+    if (mayCache &&
+        await _serveCachedVideo(
+          cache,
+          cacheKey,
+          range,
+          res,
+          requireFullRange: biliMp4,
+        )) {
       return;
     }
 
@@ -956,10 +1013,13 @@ class LocalRelay {
     //   所以网盘线路上没有 Range 时，主动合成首段 `bytes=0-<span-1>`，
     //   让上游回 206 + Content-Range —— 有总长、能 seek、速度也回到正常档。
     final knownTotal = _playTotalSizes[target];
-    final clamped = _shouldClampRange(provider, target)
-        ? clampRange(range, totalLength: knownTotal) ??
-              'bytes=0-${(knownTotal != null && knownTotal > 0 && knownTotal < _firstUpstreamRangeBytes ? knownTotal : _firstUpstreamRangeBytes) - 1}'
-        : range;
+    final biliRange = biliMp4 ? _biliRange(range, knownTotal) : null;
+    final clamped =
+        biliRange ??
+        (_shouldClampRange(provider, target)
+            ? clampRange(range, totalLength: knownTotal) ??
+                  'bytes=0-${(knownTotal != null && knownTotal > 0 && knownTotal < _firstUpstreamRangeBytes ? knownTotal : _firstUpstreamRangeBytes) - 1}'
+            : range);
     final changed = clamped != range;
     if (changed) {
       AppLog.i(
@@ -1136,6 +1196,37 @@ class LocalRelay {
       upstream,
       HttpHeaders.contentRangeHeader,
     );
+    // 长 MP4 先取小块，允许内核立刻另开尾部请求读 moov。对下游仍是
+    // 原本请求的完整区间，不能把第一块的长度当成影片长度或提前 EOF。
+    int? joinedLength;
+    if (biliRange != null &&
+        upstream.statusCode == 206 &&
+        _cacheableContentType(contentType) &&
+        _responseHeader(upstream, HttpHeaders.contentEncodingHeader).isEmpty) {
+      final m = _byteRange.firstMatch(contentRange);
+      final total = int.tryParse(m?[3] ?? '') ?? 0;
+      final first = int.tryParse(m?[1] ?? '') ?? -1;
+      final last = int.tryParse(m?[2] ?? '') ?? -1;
+      final requested = _parseByteRange(range ?? 'bytes=0-', total);
+      if (requested != null &&
+          requested.$1 == first &&
+          last >= first &&
+          last <= requested.$2 &&
+          upstream.contentLength == last - first + 1) {
+        res.headers.set(HttpHeaders.acceptRangesHeader, 'bytes');
+        if (range == null) {
+          res.statusCode = HttpStatus.ok;
+          res.headers.removeAll(HttpHeaders.contentRangeHeader);
+        } else {
+          res.headers.set(
+            HttpHeaders.contentRangeHeader,
+            'bytes $first-${requested.$2}/$total',
+          );
+        }
+        res.contentLength = requested.$2 - first + 1;
+        if (last < requested.$2) joinedLength = res.contentLength;
+      }
+    }
     final full =
         cacheable && upstream.statusCode == 200 && contentRange.isEmpty;
     final wholeVideo = full && _wholeVideoContentType(contentType);
@@ -1197,7 +1288,9 @@ class LocalRelay {
       target,
       writer: writer,
       blocks: blocks,
+      joinedLength: joinedLength,
       resume: (written) => _resumePlayBody(
+        joinedLength: joinedLength,
         original: upstream,
         written: written,
         target: target,
@@ -1213,8 +1306,9 @@ class LocalRelay {
     StreamDiskCache cache,
     String key,
     String? range,
-    HttpResponse res,
-  ) async {
+    HttpResponse res, {
+    required bool requireFullRange,
+  }) async {
     var entry = await cache.lookup(key);
     var offset = 0;
     var total = entry?.length ?? 0;
@@ -1232,6 +1326,11 @@ class LocalRelay {
       }
       final block = await cache.lookupBlock(key, start, end);
       if (block == null) return false;
+      if (requireFullRange &&
+          end == null &&
+          block.offset + block.entry.length < block.total) {
+        return false;
+      }
       entry = block.entry;
       offset = block.offset;
       total = block.total;
@@ -1300,9 +1399,27 @@ class LocalRelay {
     PlaySeekProbe.instance.noteRange(start: start, total: total);
   }
 
-  /// 该线路是否是会出现「跨度限速」的网盘 CDN。
-  /// 只对夸克 / UC / 百度夹取：普通 HTTP 直链、WebDAV、B 站 CDN 没有这个
-  /// 问题，没必要把一次长请求拆成几十段。provider 缺失时按 host 兜底
+  static const _biliReadBytes = 8 * 1024 * 1024;
+
+  static String? _biliRange(String? range, int? total) {
+    final match = RegExp(
+      r'^bytes=(\d+)-(\d*)$',
+      caseSensitive: false,
+    ).firstMatch(range ?? 'bytes=0-');
+    if (match == null) return null;
+    final start = int.tryParse(match[1]!);
+    final end = int.tryParse(match[2]!);
+    if (start == null ||
+        (match[2]!.isNotEmpty && (end == null || end < start))) {
+      return null;
+    }
+    var last = start + (start == 0 ? 1024 * 1024 : _biliReadBytes) - 1;
+    if (total != null) last = min(last, total - 1);
+    if (end != null) last = min(last, end);
+    return last >= start ? 'bytes=$start-$last' : null;
+  }
+
+  /// 只对夸克 / UC / 百度使用网盘夹取逻辑。provider 缺失时按 host 兜底
   /// （壳的 `do=pan` 有时不带 `site` 参数）。
   static bool _shouldClampRange(String provider, String target) {
     final p = provider.toLowerCase().trim();
@@ -2811,6 +2928,7 @@ class LocalRelay {
     try {
       return await send(primaryClient);
     } on HandshakeException catch (e) {
+      if (_liveOnly) rethrow;
       // 视频 CDN 常见「证书链缺中间证书 / 自签」：浏览器播放器通常放行，
       // Dart 的严格校验会直接拒绝。仅对无副作用的 GET/HEAD 用兼容客户端重试一次。
       if (method != 'GET' && method != 'HEAD') rethrow;
@@ -2845,6 +2963,9 @@ class LocalRelay {
     final original = Uri.parse(url);
     var current = original;
     for (var hop = 0; hop <= 5; hop++) {
+      if (_liveOnly && RelayAccessPolicy.isPrivateHost(current.host)) {
+        throw const HttpException('直播代理不支持内网地址');
+      }
       final req = await targetClient.openUrl(method, current);
       final crossOrigin = !_isSameOrigin(original, current);
       req.headers.set(HttpHeaders.acceptEncodingHeader, 'identity');

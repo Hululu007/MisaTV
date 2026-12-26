@@ -23,6 +23,7 @@ class UpdateDownloader {
   static Future<void> openDownloaded(
     String path, {
     bool afterPermission = false,
+    bool compatibility = false,
   }) async {}
 
   static Future<void> revealDownload(String path) async {}

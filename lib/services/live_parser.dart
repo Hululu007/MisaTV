@@ -297,9 +297,12 @@ class LiveParser {
       final channel = _Channel()..name = split.first.trim();
       _mergeMetaToChannel(channel, pendingMeta);
       final urls = <String>[];
-      for (final part in splitPlaylistEntries(
-        split.sublist(1).join(',').trim(),
-      )) {
+      final value = split.sublist(1).join(',').trim();
+      // 网页台的 #/path、#?id= 等是前端路由。只有下一条线路才开始分隔。
+      final entries = value.contains('webview://')
+          ? value.split(RegExp(r'#(?=\s*[a-zA-Z][a-zA-Z0-9+.-]*://)'))
+          : splitPlaylistEntries(value);
+      for (final part in entries) {
         final url = escapeKeycapHash(part.trim());
         if (isLiveUrl(url) && !urls.contains(url)) urls.add(url);
       }

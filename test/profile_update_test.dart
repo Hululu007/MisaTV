@@ -1,6 +1,10 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math';
 
+import 'package:archive/archive.dart';
+import 'package:crypto/crypto.dart' as crypto;
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:kniephos/core/net/app_http.dart';
@@ -14,7 +18,26 @@ import 'package:kniephos/services/py_spider_service.dart';
 import 'package:kniephos/services/search_service.dart';
 import 'package:kniephos/services/source_service.dart';
 import 'package:kniephos/state/app_state.dart';
+import 'package:path_provider_platform_interface/path_provider_platform_interface.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+
+class _LocalHttp extends HttpOverrides {}
+
+class _SupportPath extends PathProviderPlatform {
+  _SupportPath(this.root);
+  final Directory root;
+  @override
+  Future<String> getApplicationSupportPath() async => root.path;
+}
+
+List<int> _jar(int seed, {String name = 'classes.dex'}) {
+  final random = Random(seed);
+  return ZipEncoder().encode(
+    Archive()..addFile(
+      ArchiveFile.bytes(name, List.generate(2048, (_) => random.nextInt(256))),
+    ),
+  );
+}
 
 class _FakeHttp extends AppHttp {
   _FakeHttp(this.responses);
@@ -101,6 +124,188 @@ void main() {
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
         .setMockMethodCallHandler(pathProvider, null);
     await supportDir.delete(recursive: true);
+  });
+
+  group('同地址 JAR 更新', () {
+    late HttpServer server;
+    late List<int> bytes;
+    late String url;
+    late List<String?> validators;
+    Completer<void>? pause304;
+    late Completer<void> received304;
+    setUp(() async {
+      final paths = PathProviderPlatform.instance;
+      PathProviderPlatform.instance = _SupportPath(supportDir);
+      addTearDown(() => PathProviderPlatform.instance = paths);
+      server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => server.close(force: true));
+      bytes = _jar(1);
+      validators = [];
+      pause304 = null;
+      received304 = Completer<void>();
+      url = 'http://127.0.0.1:${server.port}/spider.jar';
+      server.listen((req) async {
+        final etag = req.headers.value('if-none-match');
+        validators.add(etag);
+        final res = req.response;
+        res.headers.set('etag', '"v1"');
+        if (etag == '"v1"') {
+          if (!received304.isCompleted) received304.complete();
+          await pause304?.future;
+          res.statusCode = HttpStatus.notModified;
+        } else {
+          res.add(bytes);
+        }
+        await res.close();
+      });
+    });
+
+    for (final md5 in [false, true]) {
+      test(
+        '刷新订阅直接更新已用包、未使用的包不下载，声明 MD5=$md5',
+        () => HttpOverrides.runWithHttpOverrides(() async {
+          final jar = md5 ? '$url;md5;${crypto.md5.convert(bytes)}' : url;
+          final http = _FakeHttp({
+            _urlOne: jsonEncode({
+              'spider': jar,
+              'sites': [
+                {'key': 'a', 'name': 'A', 'type': 3, 'api': 'csp_A'},
+                {
+                  'key': 'b',
+                  'name': 'B',
+                  'type': 3,
+                  'api': 'csp_B',
+                  'jar': jar,
+                },
+                {
+                  'key': 'c',
+                  'name': 'C',
+                  'type': 3,
+                  'api': 'csp_C',
+                  'jar': '$url?unused',
+                },
+              ],
+            }),
+          });
+          final app = await _newApp(http);
+          await app.importFromUrl(_urlOne);
+          final service = app.sourceService.jar;
+          const site = SourceBean(key: 'a', name: 'A', type: 3, api: 'csp_A');
+          final firstBytes = bytes;
+          final original = await service.acquireJar(site);
+          expect(await original.readAsBytes(), bytes);
+          expect(validators, [null]);
+          bytes = _jar(2);
+          await app.refreshProfile(app.profiles.single.id);
+          expect(validators, [null, null]);
+          final fresh = await service.acquireJar(site);
+          expect(fresh.path, isNot(original.path));
+          expect(await fresh.readAsBytes(), bytes);
+          expect(await original.readAsBytes(), firstBytes);
+          final next = JarSpiderService()..globalJar = jar;
+          await next.purgeJarCaches(service.jarKeysOf(app.config!));
+          expect(original.existsSync(), isFalse);
+          expect((await next.acquireJar(site)).path, fresh.path);
+          await next.refreshCachedJars(app.config!, force: false);
+          expect(validators, [null, null, '"v1"']);
+          expect((await next.acquireJar(site)).path, fresh.path);
+          await next.purgeJarCaches({});
+          expect(fresh.existsSync(), isFalse);
+        }, _LocalHttp()),
+      );
+    }
+
+    test(
+      '旧版周更标记不阻止启动检查，坏包回退，并发刷新只回源一次',
+      () => HttpOverrides.runWithHttpOverrides(() async {
+        final service = JarSpiderService()..globalJar = url;
+        const site = SourceBean(key: 'a', name: 'A', type: 3, api: 'csp_A');
+        final original = await service.acquireJar(site);
+        File('${original.path}.checked')
+            .writeAsStringSync(DateTime.now().toIso8601String());
+        final next = JarSpiderService()..globalJar = url;
+        final config = SiteConfig(spider: url);
+        bytes = _jar(3);
+        final goodBytes = bytes;
+        await next.refreshCachedJars(config, force: false);
+        final updated = await next.acquireJar(site);
+        expect(updated.readAsBytesSync(), bytes);
+        expect(validators.length, 2);
+        bytes = List.filled(2048, 60);
+        await Future.wait(
+          List.generate(5, (_) => next.refreshCachedJars(config)),
+        );
+        expect(validators.length, 3);
+        expect((await next.acquireJar(site)).readAsBytesSync(), goodBytes);
+        await server.close(force: true);
+        await next.refreshCachedJars(config);
+        expect((await next.acquireJar(site)).readAsBytesSync(), goodBytes);
+      }, _LocalHttp()),
+    );
+
+    test(
+      '未刷新订阅时首次调用也检查，碰上手动刷新仍强制回源一次',
+      () => HttpOverrides.runWithHttpOverrides(() async {
+        const site = SourceBean(key: 'a', name: 'A', type: 3, api: 'csp_A');
+        final config = SiteConfig(spider: url);
+        final old = JarSpiderService()..globalJar = url;
+        await old.acquireJar(site);
+        final restarted = JarSpiderService()..globalJar = url;
+        pause304 = Completer<void>();
+        final reading = restarted.acquireJar(site);
+        await received304.future.timeout(const Duration(seconds: 4));
+        bytes = _jar(7);
+        final forced = Future.wait(
+          List.generate(3, (_) => restarted.refreshCachedJars(config)),
+        );
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+        pause304!.complete();
+        await reading;
+        await forced;
+        expect((await restarted.acquireJar(site)).readAsBytesSync(), bytes);
+        expect(validators, [null, '"v1"', null]);
+      }, _LocalHttp()),
+    );
+
+    test(
+      'Android 同址更新切换实例键和 DexClassLoader 路径，错误格式不替换',
+      () => HttpOverrides.runWithHttpOverrides(() async {
+        final jar = JarSpiderAndroidService(
+          driveTokens: () => {},
+          driveSeed: () => {},
+        )..globalJar = url;
+        const site = SourceBean(key: 'a', name: 'A', type: 3, api: 'csp_A');
+        final config = SiteConfig(spider: url);
+        const channel = MethodChannel('com.kniephos.kniephos/spider');
+        final messenger =
+            TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+        final loads = <MethodCall>[];
+        messenger.setMockMethodCallHandler(channel, (call) async {
+          if (call.method == 'loadSpider') loads.add(call);
+          return {'ok': true, 'data': 'ok'};
+        });
+        addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+        await jar.live(site, '');
+        bytes = _jar(2);
+        await jar.refreshCachedJars(config);
+        await jar.live(site, '');
+        expect(loads.length, 2);
+        expect(
+          loads.last.arguments['paths'],
+          isNot(equals(loads.first.arguments['paths'])),
+        );
+        expect(
+          loads.last.arguments['instanceKey'],
+          isNot(loads.first.arguments['instanceKey']),
+        );
+        final goodBytes = bytes;
+        bytes = _jar(4, name: 'A.class');
+        await jar.refreshCachedJars(config);
+        await jar.live(site, '');
+        expect(loads.length, 2);
+        expect((await jar.acquireJar(site)).readAsBytesSync(), goodBytes);
+      }, _LocalHttp()),
+    );
   });
 
   for (final suffix in ['/?ac=list&token=a%2Bb', '']) {
