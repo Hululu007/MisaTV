@@ -10,6 +10,20 @@ void main() {
     LiveKeyLayer layer = LiveKeyLayer.root,
   }) => liveKeyActionOf(key, tvSemantics: tv, layer: layer);
 
+  test('桌面和 TV 的专用音量键与静音键交给系统', () {
+    for (final tv in [false, true]) {
+      for (final layer in LiveKeyLayer.values) {
+        for (final key in [
+          LogicalKeyboardKey.audioVolumeUp,
+          LogicalKeyboardKey.audioVolumeDown,
+          LogicalKeyboardKey.audioVolumeMute,
+        ]) {
+          expect(of(key, tv: tv, layer: layer), LiveKeyAction.none);
+        }
+      }
+    }
+  });
+
   group('根焦点 · TV 语义', () {
     test('OK = 呼出频道面板', () {
       expect(of(LogicalKeyboardKey.enter), LiveKeyAction.openChannels);
@@ -42,7 +56,7 @@ void main() {
       expect(of(LogicalKeyboardKey.numpad7), LiveKeyAction.digit);
     });
 
-    test('媒体键 / 音量键直通', () {
+    test('媒体键直通', () {
       expect(of(LogicalKeyboardKey.mediaPlayPause), LiveKeyAction.togglePlay);
       expect(of(LogicalKeyboardKey.mediaPlay), LiveKeyAction.togglePlay);
       expect(of(LogicalKeyboardKey.mediaPause), LiveKeyAction.togglePlay);
@@ -53,9 +67,6 @@ void main() {
         of(LogicalKeyboardKey.mediaTrackPrevious),
         LiveKeyAction.channelUp,
       );
-      expect(of(LogicalKeyboardKey.audioVolumeUp), LiveKeyAction.volumeUp);
-      expect(of(LogicalKeyboardKey.audioVolumeDown), LiveKeyAction.volumeDown);
-      expect(of(LogicalKeyboardKey.audioVolumeMute), LiveKeyAction.toggleMute);
     });
 
     test('桌面快捷键不丢', () {

@@ -78,7 +78,7 @@ LiveKeyAction liveKeyActionOf(
   // 数字键换台在两种语义下都保留（面板层已在上面拦掉）。
   if (tvDigitOf(key) != null) return LiveKeyAction.digit;
 
-  // 媒体键 / 音量键直通。
+  // 专用音量键交给系统，避免同时改变系统和播放器音量。
   switch (intent) {
     case TvIntent.playPause:
       return LiveKeyAction.togglePlay;
@@ -90,11 +90,9 @@ LiveKeyAction liveKeyActionOf(
     case TvIntent.previous:
       return LiveKeyAction.channelUp;
     case TvIntent.volumeUp:
-      return LiveKeyAction.volumeUp;
     case TvIntent.volumeDown:
-      return LiveKeyAction.volumeDown;
     case TvIntent.mute:
-      return LiveKeyAction.toggleMute;
+      return LiveKeyAction.none;
     default:
       break;
   }
